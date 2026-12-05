@@ -114,7 +114,7 @@ categories:
     command: AT+COPS={mode},{format},"{oper}",{AcT}
     get: AT+COPS?
     caps: AT+COPS=?
-    description: Select an operator; Caps scans networks and may take several minutes
+    description: Get reads the current operator and RAT. Scan operators lists visible networks and can take several minutes.
     params:
     - id: mode
       label: Mode
@@ -280,14 +280,32 @@ categories:
   - name: AT+CGDATA caps
     command: AT+CGDATA=?
     description: List supported packet-data protocols; this does not query connection state
+  - name: AT+CGCONTRDP (all active)
+    command: AT+CGCONTRDP
+    description: Read all active primary context parameters, including bearer ID, local IP, gateway, DNS and P-CSCF
   - name: AT+CGCONTRDP
     command: AT+CGCONTRDP={cid}
     caps: AT+CGCONTRDP=?
-    description: Read active context parameters, including assigned addresses and DNS if available
+    description: Read active context parameters by ID
     params:
     - id: cid
       label: Active context ID
       default: '1'
+  - name: AT+CGDSCONT?
+    command: AT+CGDSCONT?
+    description: List configured secondary packet contexts
+  - name: AT+CGSCONTRDP
+    command: AT+CGSCONTRDP
+    description: Read active dedicated bearers and their parent contexts
+  - name: AT+CGEQOSRDP
+    command: AT+CGEQOSRDP
+    description: Read network-assigned LTE bearer QoS for active contexts
+  - name: AT+C5GQOSRDP
+    command: AT+C5GQOSRDP
+    description: Read network-assigned 5G QoS flow parameters
+  - name: AT+CIREG?
+    command: AT+CIREG?
+    description: Read IMS registration and capability flags
 - name: Power & Mode
   commands:
   - name: AT+CFUN

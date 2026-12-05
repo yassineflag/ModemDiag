@@ -1,7 +1,7 @@
 """Read-only dashboard queries and conservative AT response decoding.
 
-Standard fields follow 3GPP TS 27.007. Cell extensions follow Quectel's
-RG520N/RM5x0N manual and Fibocom's FM350 manual; other layouts stay in the log.
+Every profile starts with the same 3GPP TS 27.007 reads. Supported cell
+profiles can supplement the resulting registration and signal information.
 """
 import csv
 from dataclasses import dataclass, field
@@ -13,7 +13,12 @@ NOT_REPORTED = "Not reported"
 TECHNOLOGIES = {
     0: "GSM", 1: "GSM Compact", 2: "UMTS", 3: "EDGE", 4: "HSDPA",
     5: "HSUPA", 6: "HSPA", 7: "LTE", 8: "EC-GSM-IoT", 9: "NB-IoT",
-    10: "LTE / 5G", 11: "5G NR", 12: "5G NG-RAN", 13: "LTE / 5G NSA",
+    10: "LTE (5G core)", 11: "5G NR", 12: "5G NG-RAN", 13: "LTE / 5G NSA",
+    14: "Satellite NB-IoT", 15: "Satellite LTE", 16: "Satellite NG-RAN",
+}
+OPERATOR_AVAILABILITY = {
+    0: "Unknown", 1: "Available", 2: "Current", 3: "Forbidden",
+    4: "Forbidden · supports disaster roaming",
 }
 REGISTRATION = {
     0: "Not registered", 1: "Registered · home", 2: "Searching",
@@ -22,10 +27,21 @@ REGISTRATION = {
     9: "Registered · CSFB not preferred", 10: "Registered · roaming, CSFB not preferred",
     11: "Limited service",
 }
+IDENTITY_QUERIES = ("AT+CGMI", "AT+CGMM", "AT+CGMR")
+SIGNALLING_MODES = {0: "Idle", 1: "Connected"}
 REGISTRATION_QUERIES = {
     "AT+CREG?": "CS", "AT+CGREG?": "PS", "AT+CEREG?": "EPS / LTE",
     "AT+C5GREG?": "5GS", "AT+CIREG?": "IMS",
 }
+
+
+@dataclass
+class OperatorScanEntry:
+    name: str
+    short_name: str
+    plmn: str
+    technology: str
+    availability: str
 
 
 @dataclass
@@ -60,12 +76,22 @@ class DataContext:
     apn: str = "—"
     active: bool | None = None
     addresses: list[str] = field(default_factory=list)
+    session_apn: str = "—"
+    parent_cid: str = "—"
+    bearer_id: str = "—"
+    gateways: list[str] = field(default_factory=list)
+    dns: list[str] = field(default_factory=list)
+    pcscf: list[str] = field(default_factory=list)
+    ims_signalling: bool | None = None
+    qos: list[str] = field(default_factory=list)
 
 
 @dataclass
 class NetworkSnapshot:
     device: str = NOT_REPORTED
     vendor: str = ""
+    model: str = ""
+    cell_profile: str = "3GPP only"
     operator: str = NOT_REPORTED
     technology: str = NOT_REPORTED
     sim: str = NOT_REPORTED
@@ -80,6 +106,9 @@ class NetworkSnapshot:
     plmn: str = NOT_REPORTED
     functionality: str = NOT_REPORTED
     contexts: list[DataContext] = field(default_factory=list)
+    registration_modes: dict[str, int] = field(default_factory=dict)
+    ims_capabilities: str = NOT_REPORTED
+    signalling: str = NOT_REPORTED
 
 
 def _steps(commands):
@@ -90,7 +119,9 @@ def _steps(commands):
 
 def overview_steps():
     return _steps([
-        ("ATI", "Modem identity", "OK"),
+        ("AT+CGMI", "Manufacturer", "OK"),
+        ("AT+CGMM", "Model", "OK"),
+        ("AT+CGMR", "Firmware revision", "OK"),
         ("AT+CPIN?", "SIM readiness", "+CPIN:"),
         ("AT+COPS?", "Operator and radio technology", "+COPS:"),
         ("AT+CSQ", "Signal strength", "+CSQ:"),
@@ -105,23 +136,92 @@ def overview_steps():
         ("AT+CGDCONT?", "APN and data contexts", "+CGDCONT:"),
         ("AT+CGACT?", "Data context activation", "+CGACT:"),
         ("AT+CGPADDR", "Assigned IP addresses", "+CGPADDR:"),
+        ("AT+CGCONTRDP", "Active data session parameters", "OK"),
+        ("AT+CGDSCONT?", "Configured secondary contexts", "OK"),
+        ("AT+CGSCONTRDP", "Active dedicated bearers and QoS flows", "OK"),
+        ("AT+CGEQOSRDP", "LTE bearer QoS", "OK"),
+        ("AT+C5GQOSRDP", "5G session QoS", "OK"),
+        ("AT+CSCON?", "Signalling connection state", "+CSCON:"),
     ])
 
 
-def cell_steps(snapshot):
-    if snapshot.vendor == "Quectel":
-        return _steps([
-            ('AT+QENG="servingcell"', "Serving cells", "+QENG:"),
-            ('AT+QENG="neighbourcell"', "Neighbour cells", "+QENG:"),
-        ])
-    # GTCCINFO layouts and encodings vary; only decode the documented FM350 one.
-    if snapshot.vendor == "Fibocom" and re.search(r"\bFM350[\w-]*", snapshot.device, re.I):
-        return _steps([("AT+GTCCINFO?", "Serving and neighbour cells", "+GTCCINFO:")])
-    return []
+# Only advertise profiles for which we can decode cell observations.
+CELL_COMMANDS = {
+    "Quectel": (
+        ('AT+QENG="servingcell"', "Serving cells", "+QENG:"),
+        ('AT+QENG="neighbourcell"', "Neighbour cells", "+QENG:"),
+    ),
+    "Fibocom FM350": (("AT+GTCCINFO?", "Serving and neighbour cells", "+GTCCINFO:"),),
+}
+
+
+def resolve_cell_profile(choice, snapshot):
+    if choice == "Auto":
+        if re.search(r"\bQuectel\b", snapshot.vendor, re.I):
+            return "Quectel"
+        if (re.search(r"\bFibocom\b", snapshot.vendor, re.I)
+                and re.search(r"\bFM350(?:\b|[-_])", snapshot.model, re.I)):
+            return "Fibocom FM350"
+    return choice if choice in CELL_COMMANDS else "3GPP only"
+
+
+def cell_steps(profile):
+    return _steps(CELL_COMMANDS.get(profile, ()))
+
+
+def cell_reporting_target(snapshot):
+    """Find the registered domain whose reporting mode omits serving-cell details."""
+    if any(cell.role == "Serving" for cell in snapshot.cells):
+        return None
+    for command in ("AT+C5GREG?", "AT+CEREG?", "AT+CGREG?", "AT+CREG?"):
+        if snapshot.registrations[REGISTRATION_QUERIES[command]].startswith("Registered"):
+            mode = snapshot.registration_modes.get(command)
+            return (command, mode) if mode in (0, 1) else None
+    return None
+
+
+def cell_reporting_steps(query, previous_mode):
+    command = query[:-1]
+    return _steps([
+        (f"{command}=2", "Temporarily enabling serving-cell reporting", "OK"),
+        (query, "Reading the serving cell", command[2:] + ":"),
+        (f"{command}={previous_mode}", "Restoring registration reporting", "OK"),
+    ])
 
 
 def _fields(text):
     return [value.strip() for value in next(csv.reader([text], skipinitialspace=True))]
+
+
+def parse_operator_scan(response: str) -> list[OperatorScanEntry]:
+    """Decode the operator tuples in a 3GPP +COPS test response."""
+    body = []
+    for line in response.splitlines():
+        line = line.strip()
+        if line.startswith("+COPS:"):
+            body.append(line.removeprefix("+COPS:").strip())
+        elif body and line and line[0] in '(,)"0123456789':
+            body.append(line)
+
+    entries = []
+    # Quoted names may include commas, parentheses and doubled quotes.
+    for group in re.finditer(r'\(((?:"(?:[^"]|"")*"|[^"()])*)\)', "".join(body)):
+        try:
+            fields = _fields(group[1])
+        except csv.Error:
+            continue
+        if len(fields) not in (4, 5):
+            continue
+        status, name, short_name, plmn, *radio = fields
+        availability = OPERATOR_AVAILABILITY.get(_integer(status))
+        if not availability or (plmn and not re.fullmatch(r"[0-9]{5,6}", plmn)):
+            continue
+        access_code = _integer(radio[0]) if radio else None
+        technology = (TECHNOLOGIES.get(access_code, f"AcT {access_code}")
+                      if access_code is not None else NOT_REPORTED)
+        entries.append(OperatorScanEntry(name or NOT_REPORTED, short_name or NOT_REPORTED,
+                                         plmn or NOT_REPORTED, technology, availability))
+    return entries
 
 
 def _integer(value):
@@ -150,6 +250,69 @@ def _address(value):
             address = ipaddress.IPv6Address(bytes(int(part) for part in octets))
             return str(address) if not address.is_unspecified else None
         return None
+
+
+def _addresses(values):
+    return [address for value in values if (address := _address(value))]
+
+
+def _session_address(value):
+    # CGCONTRDP may append the subnet mask to the address as decimal octets.
+    octets = value.split(".")
+    if len(octets) in (8, 32):
+        value = ".".join(octets[:len(octets) // 2])
+    return _address(value.partition("/")[0])
+
+
+def _context_details(context, command, values):
+    if command == "AT+CGDCONT?" and len(values) >= 3:
+        context.protocol, context.apn = map(_value, values[1:3])
+    elif command == "AT+CGACT?" and len(values) >= 2:
+        context.active = {"0": False, "1": True}.get(values[1])
+    elif command == "AT+CGPADDR":
+        context.addresses.extend(_addresses(values[1:]))
+    elif command == "AT+CGCONTRDP" and len(values) >= 3:
+        context.active = True
+        context.bearer_id, context.session_apn = map(_value, values[1:3])
+        if len(values) >= 4 and (address := _session_address(values[3])):
+            context.addresses.append(address)
+        context.gateways.extend(_addresses(values[4:5]))
+        context.dns.extend(_addresses(values[5:7]))
+        context.pcscf.extend(_addresses(values[7:9]))
+        if len(values) >= 10 and values[9] in ("0", "1"):
+            context.ims_signalling = values[9] == "1"
+    elif command == "AT+CGDSCONT?" and len(values) >= 2:
+        context.parent_cid = _value(values[1])
+    elif command == "AT+CGSCONTRDP" and len(values) >= 3:
+        context.active = True
+        context.parent_cid, context.bearer_id = map(_value, values[1:3])
+        if len(values) >= 4 and values[3] in ("0", "1"):
+            context.ims_signalling = values[3] == "1"
+        if len(values) >= 7 and values[6].isdigit():
+            context.qos.append(f"QFI {values[6]}")
+    elif command in ("AT+CGEQOSRDP", "AT+C5GQOSRDP") and len(values) >= 2 and values[1].isdigit():
+        lte = command == "AT+CGEQOSRDP"
+        label = "QCI" if lte else "5QI"
+        rate_labels = ("DL GBR", "UL GBR", "DL MBR", "UL MBR", "DL AMBR", "UL AMBR") if lte else (
+            "DL GFBR", "UL GFBR", "DL MFBR", "UL MFBR", "DL session AMBR", "UL session AMBR")
+        rates = [f"{rate} {value} kbit/s" for rate, value in zip(rate_labels, values[2:]) if value.isdigit()]
+        context.qos.append(" · ".join([f"{label} {values[1]}", *rates]))
+
+
+CONTEXT_QUERIES = {
+    "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR", "AT+CGCONTRDP", "AT+CGDSCONT?",
+    "AT+CGSCONTRDP", "AT+CGEQOSRDP", "AT+C5GQOSRDP",
+}
+
+
+def ims_capabilities(value):
+    if not re.fullmatch(r"[0-9A-Fa-f]{1,8}", value):
+        return NOT_REPORTED
+    flags = int(value, 16)
+    capabilities = [label for bit, label in ((1, "Voice"), (2, "Text"), (4, "SMS"), (8, "Video")) if flags & bit]
+    if flags & ~15:
+        capabilities.append(f"Other flags 0x{flags & ~15:X}")
+    return ", ".join(capabilities) if capabilities else NOT_REPORTED
 
 
 def _direct(value, unit):
@@ -182,7 +345,10 @@ def _quectel_cells(response):
     for line in response.splitlines():
         if not line.strip().startswith("+QENG:"):
             continue
-        values = _fields(line.split(":", 1)[1])
+        try:
+            values = _fields(line.split(":", 1)[1])
+        except csv.Error:
+            continue
         if not values:
             continue
         kind = values[0]
@@ -242,7 +408,10 @@ def _fibocom_cells(response):
     cells = []
     for line in response.splitlines():
         data = line.split(":", 1)[1] if line.strip().startswith("+GTCCINFO:") else line
-        values = _fields(data)
+        try:
+            values = _fields(data)
+        except csv.Error:
+            continue
         if len(values) < 12 or values[0] not in ("1", "2"):
             continue
         serving = values[0] == "1"
@@ -278,20 +447,24 @@ def parse_snapshot(results):
     """Build a fresh snapshot, so failed queries never retain older good values."""
     snapshot = NetworkSnapshot()
     registration_cells = []
+    identities = {}
     contexts = {}
     for result in results:
         command, response = result["command"], result["response"]
         if not result.get("success"):
             snapshot.unavailable.append(command)
             continue
-        if command == "ATI":
-            lines = [line.strip() for line in response.splitlines()
-                     if line.strip() and line.strip().upper() not in ("ATI", "OK")]
+        if command in IDENTITY_QUERIES:
+            prefix = command.removeprefix("AT") + ":"
+            lines = [line.strip().removeprefix(prefix).strip().strip('"')
+                     for line in response.splitlines()
+                     if line.strip() and line.strip().upper() not in (command, "OK")
+                     and (not line.lstrip().startswith("+") or line.lstrip().startswith(prefix))]
             if lines:
-                snapshot.device = " · ".join(lines)
-                upper = snapshot.device.upper()
-                snapshot.vendor = next((vendor for vendor in ("Quectel", "Fibocom", "SIMCom", "Telit")
-                                        if vendor.upper() in upper), "")
+                identities[command] = " · ".join(lines)
+                snapshot.device = " · ".join(identities[key] for key in IDENTITY_QUERIES if key in identities)
+                snapshot.vendor = identities.get("AT+CGMI", "")
+                snapshot.model = identities.get("AT+CGMM", "")
             continue
         if command.startswith('AT+QENG='):
             snapshot.cells.extend(_quectel_cells(response))
@@ -321,19 +494,11 @@ def parse_snapshot(results):
                 elif command == "AT+CFUN?" and values:
                     snapshot.functionality = {"0": "Minimum functionality", "1": "Full functionality",
                                               "4": "Radio disabled"}.get(values[0], f"Mode {values[0]}")
-                elif command in ("AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR") and len(values) >= 2:
-                    if not values[0].isdigit():
-                        continue
+                elif command in CONTEXT_QUERIES and len(values) >= 2 and values[0].isdigit():
                     context = contexts.setdefault(values[0], DataContext(values[0]))
-                    if command == "AT+CGDCONT?" and len(values) >= 3:
-                        context.protocol = _value(values[1])
-                        context.apn = _value(values[2])
-                        # CGDCONT's configured address is not proof of an assignment.
-                    elif command == "AT+CGACT?":
-                        context.active = {"0": False, "1": True}.get(values[1])
-                    elif command == "AT+CGPADDR":
-                        context.addresses = list(dict.fromkeys(address for value in values[1:]
-                                                              if (address := _address(value))))
+                    _context_details(context, command, values)
+                elif command == "AT+CSCON?" and len(values) >= 2:
+                    snapshot.signalling = SIGNALLING_MODES.get(_integer(values[1]), NOT_REPORTED)
                 elif command == "AT+CSQ" and values:
                     code = _integer(values[0])
                     if code is not None and 0 <= code <= 31:
@@ -348,10 +513,13 @@ def parse_snapshot(results):
                     # second field is an area code) mixed into a query response.
                     if not re.match(r"^\s*\d+\s*,\s*\d+\s*(?:,|$)", line.split(":", 1)[1]):
                         continue
+                    snapshot.registration_modes[command] = int(values[0])
                     status = _integer(values[1])
                     key = REGISTRATION_QUERIES[command]
                     snapshot.registrations[key] = ({0: "Not registered", 1: "Registered"}.get(status, NOT_REPORTED)
                                                    if key == "IMS" else REGISTRATION.get(status, NOT_REPORTED))
+                    if key == "IMS" and status == 1 and len(values) >= 3:
+                        snapshot.ims_capabilities = ims_capabilities(values[2])
                     if key != "IMS" and status in (1, 5, 6, 7, 9, 10) and len(values) >= 4:
                         radio = TECHNOLOGIES.get(_integer(values[4]), NOT_REPORTED) if len(values) >= 5 else {
                             "EPS / LTE": "LTE", "5GS": "5G NR"}.get(key, NOT_REPORTED)
@@ -364,6 +532,9 @@ def parse_snapshot(results):
                 continue
     radios = list(dict.fromkeys(cell.technology for cell in snapshot.cells if cell.role == "Serving"))
     snapshot.contexts = sorted(contexts.values(), key=lambda context: int(context.cid))
+    for context in snapshot.contexts:
+        for values in (context.addresses, context.gateways, context.dns, context.pcscf, context.qos):
+            values[:] = dict.fromkeys(values)
     if snapshot.plmn == NOT_REPORTED:
         snapshot.plmn = next((cell.plmn for cell in snapshot.cells
                               if cell.role == "Serving" and cell.plmn != "—"), NOT_REPORTED)
@@ -376,14 +547,16 @@ def parse_snapshot(results):
             for key, reading in (("RSRP", cell.rsrp), ("RSRQ", cell.rsrq), ("SINR", cell.sinr)):
                 if snapshot.signals[key].value is None and reading.value is not None:
                     snapshot.signals[key] = reading
+
     def identity(cell):
         radio = "5G" if cell.technology.startswith("5G") else cell.technology
-        return radio, cell.cell_id.upper()
+        return radio, cell.cell_id.upper().lstrip("0") or "0"
 
-    known = {identity(cell) for cell in snapshot.cells if cell.cell_id != "—"}
+    known = {identity(cell) for cell in snapshot.cells if cell.role == "Serving" and cell.cell_id != "—"}
     for cell in registration_cells:
         key = identity(cell)
         if key not in known:
             known.add(key)
+            cell.plmn = snapshot.plmn if snapshot.plmn != NOT_REPORTED else "—"
             snapshot.cells.append(cell)
     return snapshot

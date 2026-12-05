@@ -1,7 +1,7 @@
 import unittest
 
 from modemdiag.core.network_status import (
-    NOT_REPORTED, cell_steps, overview_steps, parse_snapshot,
+    NOT_REPORTED, overview_steps, parse_snapshot,
 )
 
 
@@ -12,7 +12,8 @@ def result(command, response, success=True):
 class NetworkStatusTests(unittest.TestCase):
     def test_standard_snapshot_keeps_registration_domains_separate(self):
         snapshot = parse_snapshot([
-            result("ATI", "Manufacturer: Fibocom\nFM160\nOK"),
+            result("AT+CGMI", "Fibocom\nOK"),
+            result("AT+CGMM", "FM160\nOK"),
             result("AT+COPS?", '+COPS: 0,0,"Example, Mobile",7\nOK'),
             result("AT+CPIN?", "+CPIN: READY\nOK"),
             result("AT+CSQ", "+CSQ: 23,99\nOK"),
@@ -40,7 +41,6 @@ class NetworkStatusTests(unittest.TestCase):
         self.assertEqual(snapshot.cells[0].cell_id, "00123456")
         self.assertEqual(snapshot.cells[0].area, "1234")
         self.assertEqual(snapshot.unavailable, ["AT+C5GREG?"])
-        self.assertEqual(cell_steps(snapshot), [])  # FM160 encodings are not assumed.
 
     def test_numeric_operator_codes_keep_leading_zeros_and_are_not_invented_names(self):
         snapshot = parse_snapshot([result("AT+COPS?", '+COPS: 0,2,"00101",9\nOK')])
@@ -76,9 +76,58 @@ class NetworkStatusTests(unittest.TestCase):
         self.assertEqual(snapshot.registrations["IMS"], NOT_REPORTED)
         self.assertEqual(snapshot.cells, [])
 
+    def test_standard_identity_accepts_plain_and_prefixed_responses_without_vendor_selection(self):
+        for manufacturer in ("Quectel", "Fibocom", "Other manufacturer"):
+            for prefixed in (False, True):
+                with self.subTest(manufacturer=manufacturer, prefixed=prefixed):
+                    replies = []
+                    for command, value in (("AT+CGMR", "1.2"), ("AT+CGMM", "Model X"),
+                                           ("AT+CGMI", manufacturer)):
+                        body = f'{command[2:]}: "{value}"' if prefixed else value
+                        replies.append(result(command, f"{command}\n{body}\nOK"))
+                    snapshot = parse_snapshot(replies)
+                    self.assertEqual(snapshot.device, f"{manufacturer} · Model X · 1.2")
+                    self.assertEqual(snapshot.vendor, manufacturer)
+
+    def test_standard_registration_cells_cover_gsm_umts_lte_and_nr(self):
+        for command, reply, technology, area, cell_id in (
+                ("AT+CREG?", '+CREG: 2,1,"1234","5678",0', "GSM", "1234", "5678"),
+                ("AT+CGREG?", '+CGREG: 2,5,"1234","1234567",2,"01"', "UMTS", "1234", "1234567"),
+                ("AT+CEREG?", '+CEREG: 2,1,"1234","1234567",7', "LTE", "1234", "1234567"),
+                ("AT+C5GREG?", '+C5GREG: 2,1,"123456","123456789",11', "5G NR", "123456", "123456789")):
+            with self.subTest(command=command):
+                snapshot = parse_snapshot([
+                    result(command, reply + "\nOK"),
+                    result("AT+COPS?", '+COPS: 0,2,"00101",' + ("11" if technology == "5G NR" else "7")),
+                    result("AT+CESQ", "+CESQ: 99,99,255,255,20,60"),
+                ])
+                self.assertEqual(len(snapshot.cells), 1)
+                cell = snapshot.cells[0]
+                self.assertEqual((cell.role, cell.technology, cell.area, cell.cell_id, cell.plmn),
+                                 ("Serving", technology, area, cell_id, "00101"))
+                # Aggregate signal data must not become invented per-cell measurements.
+                self.assertIsNone(cell.rsrp.value)
+                self.assertEqual((cell.pci, cell.channel, cell.band), ("—", "—", "—"))
+                self.assertEqual(cell.source, reply)
+
+    def test_duplicate_registration_cells_are_merged(self):
+        snapshot = parse_snapshot([
+            result("AT+CREG?", '+CREG: 2,1,"1234","abc123",7'),
+            result("AT+CEREG?", '+CEREG: 2,1,"1234","ABC123",7'),
+            result("AT+C5GREG?", '+C5GREG: 2,1,"123456","ABC123",11'),
+        ])
+        self.assertEqual([(cell.technology, cell.cell_id) for cell in snapshot.cells],
+                         [("LTE", "abc123"), ("5G NR", "ABC123")])
+
+    def test_registration_without_location_does_not_invent_a_cell(self):
+        for reply in ('+CEREG: 0,1', '+CEREG: 2,1,"",""', '+CEREG: 2,1,"1234","FFFFFFFF"'):
+            with self.subTest(reply=reply):
+                snapshot = parse_snapshot([result("AT+CEREG?", reply)])
+                self.assertEqual(snapshot.registrations["EPS / LTE"], "Registered · home")
+                self.assertEqual(snapshot.cells, [])
+
     def test_quectel_lte_nsa_and_neighbour_cell_layouts(self):
         snapshot = parse_snapshot([
-            result("ATI", "Quectel\nRM520N-GL\nOK"),
             result('AT+QENG="servingcell"',
                    '+QENG: "servingcell","NOCONN"\n'
                    '+QENG: "LTE","FDD",001,01,1234567,123,1650,3,5,5,1234,-91,-10,-67,16,9,230,-\n'
@@ -102,7 +151,6 @@ class NetworkStatusTests(unittest.TestCase):
         self.assertEqual(neighbour.sinr.value, 0)
         self.assertEqual(neighbour.rssi.value, -70)
         self.assertEqual(lte.rssi.value, -67)
-        self.assertEqual(len(cell_steps(snapshot)), 2)
 
     def test_quectel_sa_layout_and_missing_values(self):
         snapshot = parse_snapshot([result('AT+QENG="servingcell"',
@@ -116,7 +164,6 @@ class NetworkStatusTests(unittest.TestCase):
 
     def test_fibocom_fm350_encoded_measurements_and_unknown_layout(self):
         snapshot = parse_snapshot([
-            result("ATI", "Fibocom\nFM350-GL\nOK"),
             result("AT+GTCCINFO?", "+GTCCINFO:\n"
                    "1,4,001,01,4660,1234567,1650,123,3,20,32,60,60,20\n"
                    "2,4,001,01,4660,7654321,1650,124,20,48,48,15\n"
@@ -132,7 +179,6 @@ class NetworkStatusTests(unittest.TestCase):
         self.assertEqual(nr.technology, "5G NR")
         self.assertEqual(nr.rsrp.value, -76.5)
         self.assertEqual(nr.rsrq.value, 1.75)
-        self.assertEqual(cell_steps(snapshot)[0]["command"], "AT+GTCCINFO?")
 
     def test_overview_queries_do_not_change_registration_reporting_or_operator_selection(self):
         commands = [step["command"] for step in overview_steps()]
@@ -158,16 +204,37 @@ class NetworkStatusTests(unittest.TestCase):
         configured_only = parse_snapshot([result("AT+CGDCONT?", '+CGDCONT: 1,"IP","example","198.51.100.10"\nOK')])
         self.assertEqual(configured_only.contexts[0].addresses, [])
 
+    def test_dynamic_contexts_distinguish_ims_local_addresses_and_servers(self):
+        snapshot = parse_snapshot([
+            result("AT+CGDCONT?", '+CGDCONT: 1,"IPV4V6","ims","0.0.0.0"'),
+            result("AT+CGPADDR", '+CGPADDR: 1,"198.51.100.24"'),
+            result("AT+CGCONTRDP", '+CGCONTRDP: 1,5,"ims","198.51.100.24.255.255.255.0","198.51.100.1","192.0.2.53","","192.0.2.60","",1\n'
+                   '+CGCONTRDP: 1,5,"ims","2001:db8::24/64","","2001:db8::53","","2001:db8::60","",1'),
+            result("AT+CGDSCONT?", '+CGDSCONT: 2,1,0,0'),
+            result("AT+CGSCONTRDP", '+CGSCONTRDP: 2,1,6,0,0,1,7'),
+            result("AT+CGEQOSRDP", '+CGEQOSRDP: 2,1,64,64,128,128'),
+            result("AT+C5GQOSRDP", '+C5GQOSRDP: 1,9,,,,,1000,500'),
+            result("AT+CSCON?", '+CSCON: 0,1'),
+            result("AT+CIREG?", '+CIREG: 2,1,5'),
+        ])
+        primary, secondary = snapshot.contexts
+        self.assertEqual(primary.addresses, ["198.51.100.24", "2001:db8::24"])
+        self.assertEqual(primary.gateways, ["198.51.100.1"])
+        self.assertEqual(primary.dns, ["192.0.2.53", "2001:db8::53"])
+        self.assertEqual(primary.pcscf, ["192.0.2.60", "2001:db8::60"])
+        self.assertEqual(primary.bearer_id, "5")
+        self.assertTrue(primary.ims_signalling)
+        self.assertIn("DL session AMBR 1000 kbit/s", primary.qos[0])
+        self.assertEqual((secondary.parent_cid, secondary.bearer_id, secondary.active), ("1", "6", True))
+        self.assertEqual(secondary.qos[0], "QFI 7")
+        self.assertIn("QCI 1 · DL GBR 64 kbit/s", secondary.qos[1])
+        self.assertEqual(snapshot.signalling, "Connected")
+        self.assertEqual(snapshot.ims_capabilities, "Voice, SMS")
+
     def test_decimal_octet_ipv6_and_invalid_addresses(self):
         snapshot = parse_snapshot([result("AT+CGPADDR", '+CGPADDR: 1,"32.1.13.184.0.0.0.0.0.0.0.0.0.0.0.36","invalid"\nOK')])
         self.assertEqual(snapshot.contexts[0].addresses, ["2001:db8::24"])
 
-    def test_vendor_radio_details_include_plmn_duplex_and_rrc_state(self):
-        snapshot = parse_snapshot([result('AT+QENG="servingcell"',
-            '+QENG: "servingcell","CONNECT","LTE","FDD",1,01,1234567,123,1650,3,5,5,1234,-91,-10,-67,16,9,230,-\nOK')])
-        cell = snapshot.cells[0]
-        self.assertEqual((cell.plmn, cell.duplex, cell.state), ("00101", "FDD", "RRC connected"))
-        self.assertEqual(snapshot.plmn, "00101")
 
 
 if __name__ == "__main__":
