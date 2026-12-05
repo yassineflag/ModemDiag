@@ -18,9 +18,82 @@ jobs:
           python-version: '3.13.3'
           architecture: x64
 
+      - name: Prepare the Windows dependency review
+        shell: pwsh
+        run: |
+          # Keep Qt's dependency discovery independent of tools installed on the runner.
+          $env:MODEMDIAG_WINDOWS_REVIEW = Join-Path $env:RUNNER_TEMP 'modemdiag-windows-review.json'
+          @'
+          import json
+          import os
+          from pathlib import Path
+
+          original = Path("tools/build/windows-x64/windows-release-review.json").resolve()
+          review = json.loads(original.read_text(encoding="utf-8"))
+          # The clean Windows environment uses Schannel instead of these optional MSYS2 DLLs.
+          review["components"] = [
+              component for component in review["components"]
+              if component["component"] != "MSYS2 OpenSSL"
+          ]
+          for component in review["components"]:
+              component["notice_file"] = str(original.parent / component["notice_file"])
+          Path(os.environ["MODEMDIAG_WINDOWS_REVIEW"]).write_text(json.dumps(review), encoding="utf-8")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "MODEMDIAG_WINDOWS_REVIEW=$env:MODEMDIAG_WINDOWS_REVIEW" >> $env:GITHUB_ENV
+
       - name: Build Windows release
         shell: cmd
-        run: call build.bat --release < NUL
+        run: |
+          set "PATH=%pythonLocation%;%pythonLocation%\Scripts;%SystemRoot%\System32;%SystemRoot%"
+          call build.bat --release < NUL
+
+      - name: Check Windows startup and TLS
+        shell: pwsh
+        run: |
+          $env:Path = "$env:pythonLocation;$env:pythonLocation\Scripts;$env:SystemRoot\System32;$env:SystemRoot"
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP 'modemdiag-smoke'
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $app = 'local-ignored/dist/ModemDiag-app/ModemDiag.exe'
+          $process = Start-Process -FilePath $app -PassThru
+          try {
+            if ($process.WaitForExit(8000)) {
+              throw "ModemDiag exited during startup with code $($process.ExitCode)."
+            }
+          } finally {
+            if (!$process.HasExited) { Stop-Process -Id $process.Id }
+          }
+          @'
+          import os
+          from pathlib import Path
+          import sys
+
+          folder = Path("local-ignored/dist/ModemDiag-app/_internal").resolve()
+          if (folder / "libcrypto-3-x64.dll").exists() or (folder / "libssl-3-x64.dll").exists():
+              raise SystemExit("Unexpected external OpenSSL DLL in the Windows bundle")
+          sys.path.insert(0, str(folder))
+          qt = folder / "PyQt6/Qt6"
+          os.environ["QT_PLUGIN_PATH"] = str(qt / "plugins")
+          with os.add_dll_directory(str(qt / "bin")):
+              from PyQt6.QtCore import QCoreApplication, QTimer, QUrl
+              from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest, QSslSocket
+
+              app = QCoreApplication([])
+              backend = QSslSocket.activeBackend()
+              if backend != "schannel" or not QSslSocket.supportsSsl():
+                  raise SystemExit(f"Expected bundled Qt to use Schannel; got {backend}")
+              manager = QNetworkAccessManager()
+              reply = manager.get(QNetworkRequest(QUrl(
+                  "https://raw.githubusercontent.com/yassineflag/ModemDiag/main/release-policy.json"
+              )))
+              reply.finished.connect(app.quit)
+              QTimer.singleShot(15000, app.quit)
+              app.exec()
+              if not reply.isFinished() or reply.error() != QNetworkReply.NetworkError.NoError:
+                  raise SystemExit(f"Qt HTTPS check failed: {reply.errorString()}")
+              print(f"Bundled Qt HTTPS passed using {backend}.")
+          '@ | python -
+          exit $LASTEXITCODE
 
       - name: Report native dependency differences
         if: failure()
@@ -29,6 +102,7 @@ jobs:
           @'
           import ast
           import json
+          import os
           from pathlib import Path
 
           build = Path("local-ignored/build")
@@ -38,7 +112,7 @@ jobs:
               print("The build stopped before generating a native inventory.")
               raise SystemExit(0)
 
-          review = Path("tools/build/windows-x64/windows-release-review.json")
+          review = Path(os.environ["MODEMDIAG_WINDOWS_REVIEW"])
           expected = {
               name: digest
               for component in json.loads(review.read_text())["components"]
