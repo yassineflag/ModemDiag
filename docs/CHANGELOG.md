@@ -1,5 +1,21 @@
 # ModemDiag progress and verification
 
+## 1.3 — Linux x86_64, 2026-12-05
+
+- Added standard 3GPP reads for device identity, radio and registration state, including IMS
+  capabilities when reported. Auto selects the matching Quectel or Fibocom FM350 cell profile.
+  Either profile can also be selected manually alongside 3GPP only.
+- Added a 3GPP serving-cell read that temporarily enables detailed registration reporting and
+  restores the previous mode. Cell identity and measurements depend on the modem response.
+- Added an Operators view for results from `AT+COPS=?`. It lists network names, PLMN, access
+  technology and availability. Refresh and Live request scans while the modem is free.
+- Expanded Data contexts with available bearer IDs, secondary contexts, gateway, DNS, P-CSCF,
+  IMS signalling and QoS. The Radio card includes signalling connection state.
+- Added an Events tab for registration, signalling and packet service reports, Dashboard
+  observations and modem errors. **Read last failure** requests the modem's `AT+CEER` report.
+- The AT Commands sidebar hides empty categories and marks categories with vendor commands.
+  Auto-Detect prioritizes identified AT ports and skips identified diagnostics and NMEA ports.
+
 ## 1.2 — Linux and Windows, 2026-11-23 / 2026-11-24
 
 Linux x86_64 was released on 2026-11-23. The Windows x64 package was added on

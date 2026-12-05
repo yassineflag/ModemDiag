@@ -18,6 +18,8 @@ from tests.release_policy_fixtures import policy_document, public_key, Ed25519Pr
 
 APP = QApplication.instance() or QApplication([])
 
+FUTURE_VERSION = f"{int(mw.__version__.split('.', 1)[0]) + 1}.0"
+
 
 class MainWindowTests(unittest.TestCase):
     def setUp(self):
@@ -606,7 +608,7 @@ class MainWindowTests(unittest.TestCase):
 
     def test_updates_popup_still_shows_available_updates_and_release_restrictions(self):
         guard = self.window._release_guard
-        guard.apply_policy(policy_document(self.policy_key, latest_version="1.3.0"))
+        guard.apply_policy(policy_document(self.policy_key, latest_version=FUTURE_VERSION))
         content = []
         def inspect(box):
             content.append(box.informativeText())
@@ -615,7 +617,7 @@ class MainWindowTests(unittest.TestCase):
             self.window._show_release_status()
             guard.apply_policy(policy_document(self.policy_key, sequence=2, revoke_all=True))
             self.window._show_release_status()
-        self.assertIn("1.3.0", content[0])
+        self.assertIn(FUTURE_VERSION, content[0])
         self.assertIn(guard.message, content[1])
         self.assertTrue(guard.revoked)
         self.assertFalse(self.window._port_selector.isEnabled())
@@ -909,7 +911,7 @@ class MainWindowTests(unittest.TestCase):
         port.write.side_effect = lambda data: len(data)
         self.window._runner.run([{"command": "AT+CHECK"}])
         self.window._auto_panel._running = True
-        self.window._release_guard.apply_policy(policy_document(self.policy_key, latest_version="1.3.0"))
+        self.window._release_guard.apply_policy(policy_document(self.policy_key, latest_version=FUTURE_VERSION))
         self.assertTrue(self.window._runner.is_running)
         self.assertTrue(self.window._serial.is_connected)
         port.close.assert_not_called()
@@ -952,22 +954,22 @@ class MainWindowTests(unittest.TestCase):
 
     def test_required_update_displays_default_message_and_preserves_export_access(self):
         self.window._release_guard.apply_policy(policy_document(
-            self.policy_key, versions=[mw.__version__], latest_version="1.3.0", message=""))
+            self.policy_key, versions=[mw.__version__], latest_version=FUTURE_VERSION, message=""))
         self.assertIn("no longer supported", self.window._release_notice.text())
-        self.assertIn("1.3.0", self.window._release_notice.text())
+        self.assertIn(FUTURE_VERSION, self.window._release_notice.text())
         self.assertFalse(self.window._port_selector.isEnabled())
         self.assertTrue(self.window._release_button.isEnabled())
         self.assertTrue(self.window._auto_panel.isEnabled())
 
     def test_update_button_opens_only_the_official_release_page(self):
         self.window._release_guard.apply_policy(policy_document(
-            self.policy_key, latest_version="1.3.0", update_message="https://example.invalid"))
+            self.policy_key, latest_version=FUTURE_VERSION, update_message="https://example.invalid"))
         with patch.object(mw.QDesktopServices, "openUrl", return_value=True) as open_url:
             self.window._release_button.click()
         self.assertEqual(open_url.call_args.args[0].toString(), mw.__url__ + "/releases")
 
     def test_newer_policy_hides_update_notice_without_locking_commands(self):
-        self.window._release_guard.apply_policy(policy_document(self.policy_key, latest_version="1.3.0"))
+        self.window._release_guard.apply_policy(policy_document(self.policy_key, latest_version=FUTURE_VERSION))
         self.window._release_guard.apply_policy(policy_document(self.policy_key, sequence=2))
         self.assertTrue(self.window._release_banner.isHidden())
         self.assertTrue(self.window._port_selector.isEnabled())
