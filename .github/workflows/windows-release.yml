@@ -1,0 +1,29 @@
+name: Windows release build
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/v1.3
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13.3'
+          architecture: x64
+
+      - name: Build Windows release
+        shell: cmd
+        run: call build.bat --release < NUL
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ModemDiag-v1.3-windows-build
+          path: local-ignored/dist/ModemDiag-1.3-*.zip
+          if-no-files-found: error
