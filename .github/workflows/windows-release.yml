@@ -22,6 +22,52 @@ jobs:
         shell: cmd
         run: call build.bat --release < NUL
 
+      - name: Report native dependency differences
+        if: failure()
+        shell: pwsh
+        run: |
+          @'
+          import ast
+          import json
+          from pathlib import Path
+
+          build = Path("local-ignored/build")
+          inventory = build / "release/windows-native-inventory.json"
+          toc = build / "ModemDiag/Analysis-00.toc"
+          if not inventory.is_file():
+              print("The build stopped before generating a native inventory.")
+              raise SystemExit(0)
+
+          review = Path("tools/build/windows-x64/windows-release-review.json")
+          expected = {
+              name: digest
+              for component in json.loads(review.read_text())["components"]
+              for name, digest in component["files"].items()
+          }
+          actual = {
+              item["file"]: item["sha256"]
+              for item in json.loads(inventory.read_text())
+          }
+
+          def native_paths(items):
+              if isinstance(items, (list, tuple)):
+                  if len(items) == 3 and items[2] in ("BINARY", "EXTENSION"):
+                      name, source, _ = items
+                      origins[name.replace(chr(92), "/")] = source
+                  else:
+                      for child in items:
+                          native_paths(child)
+
+          origins = {}
+          if toc.is_file():
+              native_paths(ast.literal_eval(toc.read_text(encoding="utf-8")))
+          for name in sorted(expected.keys() | actual.keys()):
+              if expected.get(name) != actual.get(name):
+                  print(f"{name}: expected={expected.get(name)} actual={actual.get(name)}")
+                  if name in origins:
+                      print(f"  Bundled from {origins[name]}")
+          '@ | python -
+
       - uses: actions/upload-artifact@v7
         with:
           name: ModemDiag-v1.3-windows-build
