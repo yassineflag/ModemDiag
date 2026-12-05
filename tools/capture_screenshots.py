@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 from modemdiag.core import paths
 from modemdiag.core.serial_manager import SerialManager
 from modemdiag.core.release_check import ReleaseGuard
-from modemdiag.core.network_status import parse_snapshot
+from modemdiag.core.network_status import overview_steps, parse_snapshot
 from modemdiag.core.ai_client import AIClient
 from modemdiag.core.ai_diagnostics import parse_plan
 from modemdiag.ui.port_selector import PortSelectorWidget
@@ -51,7 +51,9 @@ RESPONSES = {
 
 DASHBOARD_RESPONSES = {
     **RESPONSES,
-    "ATI": "Quectel\r\nRM520N-GL (example)\r\nRevision: DEMO-FIRMWARE\r\nOK",
+    "AT+CGMI": "Example manufacturer\r\nOK",
+    "AT+CGMM": "LTE modem (example)\r\nOK",
+    "AT+CGMR": "DEMO-FIRMWARE\r\nOK",
     "AT+COPS?": '+COPS: 0,0,"Example Mobile",7\r\nOK',
     "AT+CESQ": "+CESQ: 99,99,255,255,20,50\r\nOK",
     "AT+CREG?": "+CREG: 0,0\r\nOK",
@@ -63,14 +65,7 @@ DASHBOARD_RESPONSES = {
     "AT+CGDCONT?": '+CGDCONT: 1,"IPV4V6","internet.example","0.0.0.0"\r\n+CGDCONT: 2,"IPV6","ims.example","::"\r\nOK',
     "AT+CGACT?": "+CGACT: 1,1\r\n+CGACT: 2,1\r\nOK",
     "AT+CGPADDR": '+CGPADDR: 1,"198.51.100.24"\r\n+CGPADDR: 2,"2001:db8::24"\r\nOK',
-    'AT+QENG="servingcell"': (
-        '+QENG: "servingcell","NOCONN"\r\n'
-        '+QENG: "LTE","FDD",001,01,1234567,123,1650,3,5,5,1234,-91,-10,-67,18,9,230,-\r\n'
-        '+QENG: "NR5G-NSA",001,01,747,-93,17,-11,627264,78,12,1\r\nOK'),
-    'AT+QENG="neighbourcell"': (
-        '+QENG: "neighbourcell intra","LTE",1650,124,-9,-86,-66,18,37,7,16,6,44\r\n'
-        '+QENG: "neighbourcell inter","LTE",2850,201,-12,-98,-74,8,30,7,16,6,44\r\n'
-        '+QENG: "neighbourcell intra","LTE",1650,305,-15,-104,-79,3,20,7,16,6,44\r\nOK'),
+
 }
 
 DEMO_STEPS = [
@@ -166,21 +161,21 @@ def main():
                       47, 49, 46, 43, 44, 45, 48, 51, 49, 47, 46, 44, 47, 49,
                       51, 53, 52, 50, 48, 49, 52, 54, 53, 51, 49, 48, 49, 50]
             for index, level in enumerate(levels):
-                sample = dict(DASHBOARD_RESPONSES)
+                sample = {step["command"]: DASHBOARD_RESPONSES[step["command"]]
+                          for step in overview_steps()}
                 sample["AT+CESQ"] = f"+CESQ: 99,99,255,255,20,{level}\r\nOK"
                 sample["AT+CSQ"] = f"+CSQ: {min(31, 15 + index // 5)},99\r\nOK"
                 if index < 26:
-                    pci = "120" if index < 12 else "121"
-                    sample['AT+QENG="servingcell"'] = sample['AT+QENG="servingcell"'].replace(",123,1650,", f",{pci},1650,")
+                    cell_id = "1234560" if index < 12 else "1234561"
+                    sample["AT+CEREG?"] = f'+CEREG: 2,1,"1234","{cell_id}",7\r\nOK'
                 if index < 28:
                     sample["AT+CIREG?"] = "+CIREG: 0,0\r\nOK"
                 window._dashboard.show_snapshot(parse_snapshot([
                     {"command": command, "response": response, "success": True}
                     for command, response in sample.items()]), observed_at=end - timedelta(seconds=(len(levels) - index - 1) * 10))
-            window._dashboard._status.setText("Updated 12:00:00 · Example session")
             terminal.clear()
             terminal.append_info("Network dashboard · Example session")
-            for command in ("AT+CPIN?", "AT+COPS?", "AT+CSQ", "AT+CESQ", "AT+CEREG?", "AT+CIREG?", 'AT+QENG="servingcell"'):
+            for command in ("AT+CPIN?", "AT+COPS?", "AT+CSQ", "AT+CESQ", "AT+CEREG?", "AT+CIREG?", "AT+CGATT?"):
                 exchange(terminal, command, DASHBOARD_RESPONSES)
             save("dashboard.png")
 
