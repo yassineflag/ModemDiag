@@ -23,8 +23,8 @@ from PyQt6.QtWidgets import (
     QDialog, QFormLayout, QLineEdit,
     QDialogButtonBox, QMessageBox, QInputDialog,
 )
-from PyQt6.QtCore import pyqtSignal, Qt, QTimer, QMimeData
-from PyQt6.QtGui import QDrag, QAction
+from PyQt6.QtCore import pyqtSignal, Qt, QTimer, QMimeData, QSize
+from PyQt6.QtGui import QDrag, QAction, QColor, QIcon, QPainter, QPixmap
 from modemdiag.core.paths import commands_dir, user_commands_file, favorites_file
 
 # ── Paths (resolved via core.paths — works from source AND as a binary) ────────
@@ -281,7 +281,8 @@ class CommandPanel(QWidget):
         self._on_mfr(self._current_mfr)
         row = next((i for i in range(self._cat_list.count())
                     if self._cat_list.item(i).data(Qt.ItemDataRole.UserRole) == selected), 0)
-        self._cat_list.setCurrentRow(row)
+        if self._cat_list.item(row) and not self._cat_list.item(row).isHidden():
+            self._cat_list.setCurrentRow(row)
         self._param_bar.hide()
         self._on_search(self._search_box.text())
 
@@ -437,6 +438,16 @@ class CommandPanel(QWidget):
         body.setHandleWidth(1)
 
         self._cat_list = QListWidget()
+        dot = QPixmap(8, 8)
+        dot.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(dot)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#ad895a"))
+        painter.drawEllipse(1, 1, 6, 6)
+        painter.end()
+        self._vendor_dot = QIcon(dot)
+        self._cat_list.setIconSize(QSize(8, 8))
         set_style(self._cat_list, """
             QListWidget {
                 border: none;
@@ -465,12 +476,14 @@ class CommandPanel(QWidget):
         self._cat_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
         _add_cat_btn = QPushButton("+")
-        set_tooltip(_add_cat_btn, "Add category")
+        set_tooltip(_add_cat_btn, "Create a category or add a command to an empty one")
         _add_cat_btn.setFixedHeight(22)
         set_style(_add_cat_btn, "QPushButton{border-radius:0;border:none;border-top:1px solid #21262d;"
             "color:#56d364;font-size:16px;font-weight:700;background:#161b22;}"
             "QPushButton:hover{background:#1c2128;color:#79c0ff;}")
-        _add_cat_btn.clicked.connect(self._add_category)
+        add_menu = QMenu(_add_cat_btn)
+        add_menu.aboutToShow.connect(lambda: self._populate_add_menu(add_menu))
+        _add_cat_btn.setMenu(add_menu)
 
         _sidebar = QWidget()
         _sidebar.setFixedWidth(110)
@@ -528,7 +541,6 @@ class CommandPanel(QWidget):
         self._build_fn_to_page()
         self._build_sidebar_items()
         self._on_mfr(self._current_mfr)
-        self._cat_list.setCurrentRow(0)
 
     # ── Vendor change ──────────────────────────────────────────────────────────
 
@@ -573,6 +585,7 @@ class CommandPanel(QWidget):
             self._on_cat_changed(self._cat_list.currentRow())
             return
 
+        self._stack.show()
         self._stack.setCurrentIndex(self._stack.count() - 1)
 
         results_w = QWidget()
@@ -635,17 +648,16 @@ class CommandPanel(QWidget):
 
 
     def _rebuild_all(self):
-        # Rebuild favorites page (index 0)
-        self._fill_favorites(self._pages[0])
-
-        for i, (fn_name, _, _) in enumerate(FUNCTION_TABS[1:], start=1):
-            self._fill_page(self._pages[i], fn_name, self._commands_for_function(fn_name))
-
-        for fn_name in self._user_categories:
-            page = self._fn_to_page.get(fn_name)
-            if page is None:
+        for fn_name, page in self._fn_to_page.items():
+            if fn_name == FUNCTION_TABS[0][0]:
                 continue
-            self._fill_page(page, fn_name, self._commands_for_function(fn_name))
+            commands = self._commands_for_function(fn_name)
+            self._fill_page(page, fn_name, commands)
+            vendor_commands = any(c.get("_src") == "vendor" or
+                                  (c.get("_src") == "user" and c.get("manufacturer") == self._current_mfr
+                                   and self._current_mfr != "3GPP Only") for c in commands)
+            self._set_category_state(fn_name, bool(commands), vendor_commands)
+        self._fill_favorites(self._pages[0])
 
         if self._search_box.text().strip():
             self._on_search(self._search_box.text())
@@ -771,6 +783,9 @@ class CommandPanel(QWidget):
 
         lay.addStretch()
         scroll.setWidget(w)
+
+        self._set_category_state(FUNCTION_TABS[0][0], bool(favs))
+        self._select_visible_category()
 
     # ── General page ───────────────────────────────────────────────────────────
 
@@ -979,6 +994,12 @@ class CommandPanel(QWidget):
             self._user.setdefault("added", []).append(entry)
             self._commit_config()
             self._rebuild_all()
+            for row in range(self._cat_list.count()):
+                item = self._cat_list.item(row)
+                if item.data(Qt.ItemDataRole.UserRole) == fn_name and not item.isHidden():
+                    self._search_box.clear()
+                    self._cat_list.setCurrentItem(item)
+                    break
 
     def _edit_cmd(self, cmd: dict, fn_name: str):
         dlg = _CmdDialog(self, name=cmd.get("name",""),
@@ -1083,9 +1104,43 @@ class CommandPanel(QWidget):
             self._cat_list.addItem(item)
         self._cat_list.blockSignals(False)
 
+    def _set_category_state(self, name, populated, vendor_commands=False):
+        for row in range(self._cat_list.count()):
+            item = self._cat_list.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == name:
+                item.setHidden(not populated)
+                item.setIcon(self._vendor_dot if vendor_commands else QIcon())
+                item.setToolTip(f"Includes {self._current_mfr} commands" if vendor_commands else "")
+                break
+
+    def _select_visible_category(self):
+        current = self._cat_list.currentItem()
+        if current is None or current.isHidden():
+            row = next((i for i in range(self._cat_list.count())
+                        if not self._cat_list.item(i).isHidden()), -1)
+            self._cat_list.setCurrentRow(row)
+        if not self._search_box.text().strip():
+            self._on_cat_changed(self._cat_list.currentRow())
+
+    def _populate_add_menu(self, menu):
+        menu.clear()
+        menu.addAction("New category…").triggered.connect(self._add_category)
+        empty = [self._cat_list.item(i) for i in range(self._cat_list.count())
+                 if self._cat_list.item(i).isHidden()]
+        if empty:
+            submenu = menu.addMenu("Add command to empty category")
+            for item in empty:
+                name = item.data(Qt.ItemDataRole.UserRole)
+                action = submenu.addAction(item.text())
+                if name == FUNCTION_TABS[0][0]:
+                    action.triggered.connect(self._add_favorite)
+                else:
+                    action.triggered.connect(lambda _, fn=name: self._add_user_cmd(fn))
+
     def _on_cat_changed(self, row: int):
         item = self._cat_list.item(row)
-        if item:
+        self._stack.setVisible(item is not None and not item.isHidden())
+        if item and not item.isHidden():
             fn_name = item.data(Qt.ItemDataRole.UserRole)
             page = self._fn_to_page.get(fn_name)
             if page:
@@ -1171,7 +1226,8 @@ class CommandPanel(QWidget):
         self._user_categories.append(fn_name)
         self._user["user_categories"] = self._user_categories
         self._commit_config()
-        self._cat_list.setCurrentRow(self._cat_list.count() - 1)
+        item.setHidden(True)
+        self._add_user_cmd(fn_name)
 
     def _delete_category(self, row: int, fn_name: str):
         item = self._cat_list.item(row)
@@ -1196,6 +1252,7 @@ class CommandPanel(QWidget):
             order.remove(fn_name)
             self._user["sidebar_order"] = order
         self._commit_config()
+        self._select_visible_category()
 
     def _swap_favs(self, src_cmd: str, dst_cmd: str):
         if src_cmd == dst_cmd:
@@ -1524,6 +1581,7 @@ class _ParamBar(QFrame):
 
         self._get_btn.setVisible(bool(get_cmd))
         self._caps_btn.setVisible(bool(caps_cmd))
+        self._caps_btn.setText("Scan operators" if caps_cmd == "AT+COPS=?" else "🔍 Caps")
         has_set = bool(params) and bool(template and "{" in template)
         self._fields_w.setVisible(has_set)
         self._send_btn.setVisible(has_set)

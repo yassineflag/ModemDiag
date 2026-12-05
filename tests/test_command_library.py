@@ -182,7 +182,8 @@ class CommandLibraryTests(unittest.TestCase):
         self.assertFalse(self.user_path.exists())
 
     def test_custom_category_undo_redo_rebuilds_page_mapping(self):
-        with patch.object(cp.QInputDialog, "getText", return_value=("My category", True)):
+        with patch.object(cp.QInputDialog, "getText", return_value=("My category", True)), \
+                patch.object(self.panel, "_add_user_cmd"):
             self.panel._add_category()
         self.assertIn("My category", self.panel._fn_to_page)
         self.panel.undo()
@@ -232,6 +233,50 @@ class CommandLibraryTests(unittest.TestCase):
             actual = sum(len([c for c in self.panel._commands_for_function(fn)
                               if c.get("_src") == "vendor"]) for fn, _, _ in cp.FUNCTION_TABS[1:])
             self.assertEqual(actual, expected, name)
+
+    def test_sidebar_reflects_filtered_commands_and_recovers_selection(self):
+        panel = self.panel
+        items = {panel._cat_list.item(i).data(Qt.ItemDataRole.UserRole): panel._cat_list.item(i)
+                 for i in range(panel._cat_list.count())}
+        self.assertTrue(items["GNSS"].isHidden())
+        self.assertTrue(items["Network"].icon().isNull())
+        panel._mfr_combo.setCurrentText("Fibocom")
+        panel._cat_list.setCurrentItem(items["GNSS"])
+        self.assertFalse(items["GNSS"].isHidden())
+        self.assertFalse(items["GNSS"].icon().isNull())
+        self.assertFalse(items["Network"].icon().isNull())
+        panel._mfr_combo.setCurrentText("3GPP Only")
+        self.assertTrue(items["GNSS"].isHidden())
+        self.assertTrue(items["Network"].icon().isNull())
+        self.assertFalse(panel._cat_list.currentItem().isHidden())
+        self.assertIs(panel._stack.currentWidget(),
+                      panel._fn_to_page[panel._cat_list.currentItem().data(Qt.ItemDataRole.UserRole)])
+        panel._mfr_combo.setCurrentText("Fibocom")
+        panel._profile_combo.setCurrentIndex(panel._profile_combo.findData("fm350"))
+        for name, item in items.items():
+            if name != cp.FUNCTION_TABS[0][0]:
+                commands = panel._commands_for_function(name)
+                self.assertEqual(item.isHidden(), not commands, name)
+                self.assertEqual(not item.icon().isNull(), any(c["_src"] == "vendor" for c in commands), name)
+
+    def test_empty_category_can_receive_its_first_command_and_disappear_on_undo(self):
+        panel = self.panel
+        item = next(panel._cat_list.item(i) for i in range(panel._cat_list.count())
+                    if panel._cat_list.item(i).data(Qt.ItemDataRole.UserRole) == "GNSS")
+        self.assertTrue(item.isHidden())
+        menu = cp.QMenu()
+        panel._populate_add_menu(menu)
+        empty_menu = next(action.menu() for action in menu.actions() if action.menu())
+        dialog = Mock()
+        dialog.exec.return_value = True
+        dialog.get_result.return_value = {"name": "Test GNSS", "command": "AT+TEST"}
+        with patch.object(cp, "_CmdDialog", return_value=dialog):
+            next(action for action in empty_menu.actions() if action.text() == "GNSS").trigger()
+        self.assertFalse(item.isHidden())
+        self.assertIs(panel._cat_list.currentItem(), item)
+        panel.undo()
+        self.assertTrue(next(panel._cat_list.item(i) for i in range(panel._cat_list.count())
+                             if panel._cat_list.item(i).text() == "GNSS").isHidden())
 
     def test_unknown_vendor_category_falls_back_to_other(self):
         self.panel._vendor_cache["Fibocom"] = ({"New YAML category": [{"name": "New", "command": "AT+NEW"}]}, "")
