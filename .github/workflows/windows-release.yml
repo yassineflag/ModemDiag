@@ -60,6 +60,7 @@ jobs:
           call build-windows-ci.cmd --release < NUL
 
       - name: Check Windows startup and signed online policy
+        id: smoke
         shell: pwsh
         run: |
           $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
@@ -87,16 +88,25 @@ jobs:
           }
 
       - name: Combine the Linux and Windows source records
+        id: merge
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           $linux = Join-Path $env:RUNNER_TEMP 'modemdiag-linux-source'
-          gh release download v1.3 --repo $env:GITHUB_REPOSITORY --pattern 'ModemDiag-1.3-source.zip' --dir $linux
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Expand-Archive -LiteralPath (Join-Path $linux 'ModemDiag-1.3-source.zip') -DestinationPath $linux
+          New-Item -ItemType Directory -Path $linux | Out-Null
+          $archive = Join-Path $linux 'ModemDiag-1.3-source.zip'
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v1.3/ModemDiag-1.3-source.zip"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          Expand-Archive -LiteralPath $archive -DestinationPath $linux
           .venv\Scripts\python.exe tools\release_bundle.py source --metadata (Join-Path $linux 'modemdiag\release\linux-x86_64') --metadata local-ignored/build/release
           exit $LASTEXITCODE
+
+      - name: Preserve the verified Windows build if source merging fails
+        if: failure() && steps.smoke.outcome == 'success' && steps.merge.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ModemDiag-v1.3-windows-for-source-merge
+          path: local-ignored/dist/ModemDiag-1.3-*.zip
+          if-no-files-found: error
 
       - name: Report native dependency differences
         if: failure()
