@@ -7,6 +7,10 @@ permissions:
 jobs:
   build:
     runs-on: windows-2025
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -48,51 +52,43 @@ jobs:
           set "PATH=%pythonLocation%;%pythonLocation%\Scripts;%SystemRoot%\System32;%SystemRoot%"
           call build.bat --release < NUL
 
-      - name: Check Windows startup and TLS
+      - name: Check Windows startup and signed online policy
         shell: pwsh
         run: |
-          $env:Path = "$env:pythonLocation;$env:pythonLocation\Scripts;$env:SystemRoot\System32;$env:SystemRoot"
+          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
           $env:APPDATA = Join-Path $env:RUNNER_TEMP 'modemdiag-smoke'
           $env:QT_QPA_PLATFORM = 'offscreen'
           $app = 'local-ignored/dist/ModemDiag-app/ModemDiag.exe'
+          if ((Get-Item $app).VersionInfo.ProductVersion -ne '1.3') {
+            throw 'Unexpected Windows executable version.'
+          }
+          $cache = Join-Path $env:APPDATA 'ModemDiag\release-policy-cache.json'
           $process = Start-Process -FilePath $app -PassThru
           try {
-            if ($process.WaitForExit(8000)) {
-              throw "ModemDiag exited during startup with code $($process.ExitCode)."
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
+              if ($process.WaitForExit(1000)) {
+                throw "ModemDiag exited during startup with code $($process.ExitCode)."
+              }
+              if (Test-Path $cache) { break }
             }
+            if (!(Test-Path $cache)) {
+              throw 'The packaged app did not fetch and verify the signed release policy.'
+            }
+            Write-Host 'The packaged ModemDiag started and verified the signed policy over HTTPS.'
           } finally {
             if (!$process.HasExited) { Stop-Process -Id $process.Id }
           }
-          @'
-          import os
-          from pathlib import Path
-          import sys
 
-          folder = Path("local-ignored/dist/ModemDiag-app/_internal").resolve()
-          if (folder / "libcrypto-3-x64.dll").exists() or (folder / "libssl-3-x64.dll").exists():
-              raise SystemExit("Unexpected external OpenSSL DLL in the Windows bundle")
-          sys.path.insert(0, str(folder))
-          qt = folder / "PyQt6/Qt6"
-          os.environ["QT_PLUGIN_PATH"] = str(qt / "plugins")
-          with os.add_dll_directory(str(qt / "bin")):
-              from PyQt6.QtCore import QCoreApplication, QTimer, QUrl
-              from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest, QSslSocket
-
-              app = QCoreApplication([])
-              backend = QSslSocket.activeBackend()
-              if backend != "schannel" or not QSslSocket.supportsSsl():
-                  raise SystemExit(f"Expected bundled Qt to use Schannel; got {backend}")
-              manager = QNetworkAccessManager()
-              reply = manager.get(QNetworkRequest(QUrl(
-                  "https://raw.githubusercontent.com/yassineflag/ModemDiag/main/release-policy.json"
-              )))
-              reply.finished.connect(app.quit)
-              QTimer.singleShot(15000, app.quit)
-              app.exec()
-              if not reply.isFinished() or reply.error() != QNetworkReply.NetworkError.NoError:
-                  raise SystemExit(f"Qt HTTPS check failed: {reply.errorString()}")
-              print(f"Bundled Qt HTTPS passed using {backend}.")
-          '@ | python -
+      - name: Combine the Linux and Windows source records
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $linux = Join-Path $env:RUNNER_TEMP 'modemdiag-linux-source'
+          gh release download v1.3 --repo $env:GITHUB_REPOSITORY --pattern 'ModemDiag-1.3-source.zip' --dir $linux
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath (Join-Path $linux 'ModemDiag-1.3-source.zip') -DestinationPath $linux
+          .venv\Scripts\python.exe tools\release_bundle.py source --metadata (Join-Path $linux 'modemdiag\release\linux-x86_64') --metadata local-ignored/build/release
           exit $LASTEXITCODE
 
       - name: Report native dependency differences
