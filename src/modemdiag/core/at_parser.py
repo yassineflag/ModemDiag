@@ -20,6 +20,7 @@ _URC_PREFIXES = (
     "+CIEV:", "+CRING:", "+CLIP:", "+CLCC:",
     "+CMT:", "+CDS:", "+CMTI:", "+CUSD:", "+CGEV:",
     "+QIND:", "+QIURC:", "+QSSLURC:",
+    "+CSCON:", "+CIREGU:",
     "+CPIN:",                        # SIM state change URC
     "NO CARRIER", "RING", "BUSY",
 )

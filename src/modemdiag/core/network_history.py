@@ -43,8 +43,12 @@ class NetworkHistory:
         at = at or datetime.now().astimezone()
         self.samples.append(SignalSample(at, {key: reading.value for key, reading in snapshot.signals.items()}))
 
+        new_events = []
+
         def event(message):
-            self.events.appendleft(NetworkEvent(at, message))
+            entry = NetworkEvent(at, message)
+            self.events.appendleft(entry)
+            new_events.append(entry)
 
         for attribute, key, label in (("operator", "_last_operator", "Operator"),
                                       ("technology", "_last_radio", "Radio")):
@@ -81,6 +85,8 @@ class NetworkHistory:
             if previous is not None and previous != context.active:
                 event(f"Data context {context.cid}: " + ("active" if context.active else "inactive"))
             self._last_contexts[context.cid] = context.active
+
+        return new_events
 
 
 def stronger_neighbour(snapshot):

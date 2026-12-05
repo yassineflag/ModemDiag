@@ -8,14 +8,16 @@ from PyQt6.QtWidgets import (
     QAbstractItemView, QComboBox, QListWidget, QListWidgetItem, QTabWidget, QFrame, QSizePolicy,
 )
 
-from modemdiag.core.network_status import NetworkSnapshot, NOT_REPORTED
+from modemdiag.core.network_status import CELL_COMMANDS, NetworkSnapshot, NOT_REPORTED, cell_reporting_target, resolve_cell_profile
 from modemdiag.core.network_history import NetworkHistory, stronger_neighbour, cell_name
 from modemdiag.ui.network_visuals import SignalBars, CellLandscape, SignalTimeline
 from modemdiag.ui.theme import set_style
 
 
 class DashboardPanel(QWidget):
+    observation = pyqtSignal(object, str, str)
     refresh_requested = pyqtSignal()
+    serving_cell_requested = pyqtSignal()
     terminal_toggled = pyqtSignal(bool)
 
     def __init__(self, parent=None):
@@ -26,11 +28,13 @@ class DashboardPanel(QWidget):
         self._snapshot = NetworkSnapshot()
         self._history = NetworkHistory()
         self._selected_cell = -1
+        self._operator_scan_at = None
         self._build_ui()
         self._timer = QTimer(self)
         self._timer.setInterval(10000)
         self._timer.timeout.connect(self._poll)
         self._live.toggled.connect(self._set_live)
+        self._profile.currentIndexChanged.connect(self._update_controls)
         self.set_connected(False)
 
     def _label(self, text="", muted=False):
@@ -97,13 +101,23 @@ class DashboardPanel(QWidget):
         title = self._label("Radio overview")
         set_style(title, "font-size:22px; font-weight:600; color:#e6edf3;")
         header.addWidget(title, 1)
+        profile_label = self._label("Cell profile")
+        header.addWidget(profile_label)
+        self._profile = QComboBox()
+        for choice in ("Auto", "3GPP only", *CELL_COMMANDS):
+            self._profile.addItem(choice, choice)
+        self._profile.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self._profile.setAccessibleName("Cell profile")
+        self._profile.setToolTip("Choose a profile, then refresh. Auto identifies the manufacturer during the refresh.")
+        profile_label.setBuddy(self._profile)
+        header.addWidget(self._profile)
         self._terminal_toggle = QPushButton("Terminal")
         self._terminal_toggle.setCheckable(True)
         self._terminal_toggle.setObjectName("small")
         self._terminal_toggle.toggled.connect(self.terminal_toggled)
         header.addWidget(self._terminal_toggle)
         self._live = QCheckBox("Live · 10 s")
-        self._live.setToolTip("Refresh every 10 seconds while this tab is visible. Pauses during automation or manual commands.")
+        self._live.setToolTip("Attempt a refresh every 10 seconds while the Dashboard is visible. Waits for any ongoing operator scan or other modem command.")
         header.addWidget(self._live)
         self._refresh = QPushButton("Refresh")
         self._refresh.setObjectName("primary")
@@ -129,12 +143,17 @@ class DashboardPanel(QWidget):
         self._network_hint = self._label(muted=True)
         box.addWidget(self._operator)
         box.addWidget(self._network_hint)
+        self._operator_scan_status = self._label(muted=True)
+        self._operator_scan_status.setToolTip("Operator results are in the Operators tab. Open Terminal to see AT+COPS=? and its raw response.")
+        box.addWidget(self._operator_scan_status)
         heroes.addWidget(network, 0, 0)
-        radio, box = self._summary_card("RADIO")
+        radio, box = self._summary_card("ACCESS TECHNOLOGY (RAT)")
         self._technology = self._headline(16)
         self._radio_hint = self._label(muted=True)
+        self._signalling = self._label(muted=True)
         box.addWidget(self._technology)
         box.addWidget(self._radio_hint)
+        box.addWidget(self._signalling)
         heroes.addWidget(radio, 0, 1)
         signal, box = self._summary_card("RECEIVED POWER")
         power_row = QHBoxLayout()
@@ -164,6 +183,12 @@ class DashboardPanel(QWidget):
         landscape, box = self._card("CELL LANDSCAPE")
         self._cell_note = self._label("No cell information yet.", True)
         box.addWidget(self._cell_note)
+        self._read_serving_cell = QPushButton("Read serving cell")
+        self._read_serving_cell.setToolTip(
+            "Temporarily enables detailed 3GPP registration reports and restores the previous mode after the read. "
+            "Pauses live refresh so the cell stays visible.")
+        self._read_serving_cell.clicked.connect(self.serving_cell_requested)
+        box.addWidget(self._read_serving_cell, alignment=Qt.AlignmentFlag.AlignLeft)
         self._landscape = CellLandscape()
         self._landscape.cell_selected.connect(self._select_cell)
         box.addWidget(self._landscape, 1)
@@ -224,11 +249,18 @@ class DashboardPanel(QWidget):
         detail_row.setColumnStretch(1, 2)
         details, box = self._card("RADIO & DATA DETAILS")
         tabs = QTabWidget()
-        self._cells = self._table(["Role", "Radio", "Cell ID", "TAC/LAC", "PCI/PSC", "Channel", "Band", "PLMN", "RSRP", "RSRQ", "SINR", "RSSI"])
+        self._cells = self._table(["Role", "Radio", "Operator / PLMN", "Cell ID", "TAC/LAC", "PCI/PSC", "Channel", "Band", "RSRP", "RSRQ", "SINR", "RSSI"])
         self._cells.currentCellChanged.connect(lambda row, *_: self._select_cell(row))
-        self._contexts = self._table(["CID", "State", "Protocol", "APN", "IP addresses"])
+        self._operators = self._table(["Operator", "Short name", "PLMN", "Technology (RAT)", "Availability"])
+        self._operators.setToolTip("Each row is a network and access technology reported by AT+COPS=?.")
+        self._contexts = self._table([
+            "CID", "State", "Protocol", "APN", "IP addresses", "Bearer ID", "Parent CID",
+            "Gateway", "DNS", "P-CSCF", "IMS signalling", "QoS",
+        ])
         tabs.addTab(self._cells, "Cells")
+        self._operators_index = tabs.addTab(self._operators, "Operators")
         tabs.addTab(self._contexts, "Data contexts")
+        self._detail_tabs = tabs
         box.addWidget(tabs)
         self._device = self._label(muted=True)
         self._device.setMaximumHeight(38)
@@ -248,21 +280,55 @@ class DashboardPanel(QWidget):
         scroll.setWidget(content)
         root.addWidget(scroll)
 
+    @property
+    def profile_choice(self):
+        return self._profile.currentData()
+
     def set_connected(self, connected):
         self._connected = connected
+        self._profile.setItemText(0, "Auto")
         self._busy = False
         self._live.setChecked(False)
         self._history = NetworkHistory()
+        self._operator_scan_at = None
+        self._operators.setRowCount(0)
+        self._detail_tabs.setTabText(self._operators_index, "Operators")
+        self._operator_scan_status.clear()
         self.show_snapshot(NetworkSnapshot(), timestamp=False)
         self._device.setText("Click Refresh to read modem information." if connected else "Connect a modem, then click Refresh.")
         self._status.setText("Connected · ready to refresh" if connected else "Disconnected · connect a modem to start")
         self._update_controls()
+
+    def show_operator_scan(self, message, entries=None):
+        if entries is None:
+            if self._operator_scan_at:
+                message += f" · results from {self._operator_scan_at:%H:%M:%S}"
+        else:
+            self._operator_scan_at = datetime.now().astimezone()
+            self._operators.setSortingEnabled(False)
+            self._operators.setRowCount(len(entries))
+            for row, entry in enumerate(entries):
+                values = (entry.name, entry.short_name, entry.plmn, entry.technology, entry.availability)
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setToolTip(value)
+                    self._operators.setItem(row, column, item)
+            self._operators.setSortingEnabled(bool(entries))
+            self._detail_tabs.setTabText(self._operators_index, f"Operators ({len(entries)})")
+            message += f" · {self._operator_scan_at:%H:%M:%S}"
+        self._operator_scan_status.setText(message)
 
     def set_execution_enabled(self, allowed):
         self._allowed = allowed
         if not allowed:
             self._live.setChecked(False)
         self._update_controls()
+
+    def show_no_response(self):
+        message = "No AT response · check the serial connection"
+        if self._history.samples:
+            message += f" · showing readings from {self._history.samples[-1].at:%H:%M:%S}"
+        self.set_busy(False, message)
 
     def set_busy(self, busy, message=""):
         self._busy = busy
@@ -272,8 +338,12 @@ class DashboardPanel(QWidget):
 
     def _update_controls(self):
         available = self._connected and self._allowed
+        self._profile.setEnabled(self._allowed)
         self._refresh.setEnabled(available and not self._busy)
         self._live.setEnabled(available)
+        needs_cell = self.profile_choice == "3GPP only" and cell_reporting_target(self._snapshot) is not None
+        self._read_serving_cell.setVisible(available and needs_cell)
+        self._read_serving_cell.setEnabled(available and not self._busy)
 
     def _set_live(self, live):
         if live and self._connected and self._allowed:
@@ -296,6 +366,15 @@ class DashboardPanel(QWidget):
         duration = int((samples[-1].at - samples[0].at).total_seconds()) if len(samples) > 1 else 0
         self._session.setText(f"{len(samples)} samples · {duration // 60}m {duration % 60:02d}s · {self._history.cell_changes} cell changes")
 
+    def _cell_operator(self, cell):
+        network = self._snapshot
+        if cell.plmn == "—":
+            return NOT_REPORTED
+        if (cell.role == "Serving" and cell.plmn == network.plmn
+                and network.operator not in (NOT_REPORTED, f"PLMN {cell.plmn}")):
+            return f"{network.operator} (PLMN {cell.plmn})"
+        return f"PLMN {cell.plmn}"
+
     def _select_cell(self, index):
         if not 0 <= index < len(self._snapshot.cells):
             self._selected_cell = -1
@@ -307,7 +386,7 @@ class DashboardPanel(QWidget):
         cell = self._snapshot.cells[index]
         self._selection_title.setText(f"{cell.role} · {cell_name(cell)} · RSRP {cell.rsrp.text}")
         self._selection_meta.setText(f"Cell {cell.cell_id} · TAC/LAC {cell.area} · Band {cell.band} · Channel {cell.channel}\n"
-                                     f"PLMN {cell.plmn} · {cell.duplex} · {cell.state}\n"
+                                     f"Operator: {self._cell_operator(cell)} · {cell.duplex} · {cell.state}\n"
                                      f"RSRQ {cell.rsrq.text} · SINR {cell.sinr.text} · RSSI {cell.rssi.text}")
         self._selection_meta.setToolTip(cell.source)
         if self._cells.currentRow() != index:
@@ -337,14 +416,16 @@ class DashboardPanel(QWidget):
         self._health.setText(text)
         set_style(self._health, f"font-size:15px; font-weight:600; color:{color};")
 
-    def show_snapshot(self, snapshot, timestamp=True, observed_at=None):
+    def show_snapshot(self, snapshot, timestamp=True, observed_at=None, profile_choice=None):
         self._snapshot = snapshot
         if timestamp:
-            self._history.add(snapshot, observed_at)
+            for event in self._history.add(snapshot, observed_at):
+                self.observation.emit(event.at, "Dashboard poll", event.message)
             if len(self._history.samples) == 1 and snapshot.signals["RSRP"].value is None and snapshot.signals["RSSI"].value is not None:
                 self._trace_metric.setCurrentText("RSSI")
         self._operator.setText(snapshot.operator)
         self._technology.setText(snapshot.technology)
+        self._signalling.setText(f"Signalling · {snapshot.signalling}")
         self._network_hint.setText(f"PLMN {snapshot.plmn}\n{snapshot.selection}")
         serving = [cell for cell in snapshot.cells if cell.role == "Serving"]
         bands = list(dict.fromkeys(cell.band for cell in serving if cell.band != "—"))
@@ -373,14 +454,18 @@ class DashboardPanel(QWidget):
         for key, text in statuses.items():
             label = self._services[key]
             label.setText(text)
+            if key == "IMS":
+                label.setToolTip(f"IMS capabilities · {snapshot.ims_capabilities}")
+                if snapshot.ims_capabilities != NOT_REPORTED:
+                    label.setText(f"{text}\n{snapshot.ims_capabilities}")
             color = ("#3fb950" if text in ("READY", "Attached") or text.startswith("Registered")
                      else "#8b949e" if text == NOT_REPORTED else "#d29922")
             set_style(label, f"color:{color}; font-weight:600;")
         self._cells.blockSignals(True)
         self._cells.setRowCount(len(snapshot.cells))
         for row, cell in enumerate(snapshot.cells):
-            values = (cell.role, cell.technology, cell.cell_id, cell.area, cell.pci, cell.channel,
-                      cell.band, cell.plmn, cell.rsrp.text, cell.rsrq.text, cell.sinr.text, cell.rssi.text)
+            values = (cell.role, cell.technology, self._cell_operator(cell), cell.cell_id, cell.area,
+                      cell.pci, cell.channel, cell.band, cell.rsrp.text, cell.rsrq.text, cell.sinr.text, cell.rssi.text)
             for column, text in enumerate(values):
                 item = QTableWidgetItem(text)
                 item.setToolTip(cell.source)
@@ -389,17 +474,39 @@ class DashboardPanel(QWidget):
         self._landscape.set_cells(snapshot.cells)
         self._select_cell(self._landscape.selected)
         neighbours = sum(cell.role == "Neighbour" for cell in snapshot.cells)
-        self._cell_note.setText(f"{len(serving)} serving · {neighbours} neighbours · schematic, not a location map")
+        self._cell_note.setText(
+            f"{len(serving)} serving cell{'s' if len(serving) != 1 else ''} reported · schematic, not a location map"
+            if serving else "Serving cell identity not reported")
         comparison = stronger_neighbour(snapshot)
+        if snapshot.cell_profile == "3GPP only":
+            empty_neighbours = "Neighbour cells are not available from these standard queries."
+        else:
+            empty_neighbours = f"{snapshot.cell_profile} returned no neighbour cell records."
         self._neighbour_note.setText(
             f"Neighbour PCI {comparison[1].pci} is {comparison[0]:g} dB stronger on the same radio and channel."
-            if comparison else "Solid links: serving cells · dotted links: reported neighbours · click to inspect")
+            if comparison else ("Solid links: serving cells · dotted links: reported neighbours · click to inspect"
+                                if neighbours else empty_neighbours))
+        if not serving and not neighbours:
+            if snapshot.technology != NOT_REPORTED:
+                self._selection_title.setText(f"Current RAT: {snapshot.technology} · {snapshot.operator}")
+            self._selection_meta.setText(
+                "Registration details are disabled. Use Read serving cell to request the ID."
+                if snapshot.cell_profile == "3GPP only" and cell_reporting_target(snapshot) is not None
+                else "The modem did not include a cell ID in its registration replies.")
         self._contexts.setRowCount(len(snapshot.contexts))
         for row, context in enumerate(snapshot.contexts):
             state = "Active" if context.active is True else "Inactive" if context.active is False else NOT_REPORTED
-            for column, value in enumerate((context.cid, state, context.protocol, context.apn,
-                                            ", ".join(context.addresses) or NOT_REPORTED)):
-                self._contexts.setItem(row, column, QTableWidgetItem(value))
+            apn = context.apn
+            if context.session_apn != "—" and context.session_apn != apn:
+                apn = context.session_apn if apn == "—" else f"{apn} → {context.session_apn}"
+            ims = {True: "Yes", False: "No"}.get(context.ims_signalling, NOT_REPORTED)
+            values = (context.cid, state, context.protocol, apn, ", ".join(context.addresses),
+                      context.bearer_id, context.parent_cid, ", ".join(context.gateways), ", ".join(context.dns),
+                      ", ".join(context.pcscf), ims, "\n".join(context.qos))
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value or NOT_REPORTED)
+                item.setToolTip(value)
+                self._contexts.setItem(row, column, item)
         self._events.clear()
         for event in self._history.events:
             item = QListWidgetItem(f"{event.at:%H:%M:%S}  {event.message}")
@@ -414,4 +521,8 @@ class DashboardPanel(QWidget):
         self._availability.setToolTip("\n".join(snapshot.unavailable))
         if timestamp:
             at = observed_at or datetime.now().astimezone()
-            self._status.setText(f"Updated {at:%H:%M:%S} · Refresh or enable Live to follow the network")
+            auto_profile = resolve_cell_profile("Auto", snapshot)
+            self._profile.setItemText(0, f"Auto ({auto_profile})")
+            mode = "Auto" if (profile_choice or self.profile_choice) == "Auto" else "Manual"
+            self._status.setText(f"Updated {at:%H:%M:%S} · {mode} · {snapshot.cell_profile}")
+        self._update_controls()

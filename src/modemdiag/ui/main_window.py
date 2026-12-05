@@ -28,7 +28,10 @@ from modemdiag.core.release_policy  import POLICY_URL
 from modemdiag.core.appearance      import load_theme, save_theme
 from modemdiag.core.config_transfer import export_configuration, read_archive, import_configuration
 from modemdiag.core.at_parser       import split_lines, complete_lines, LineType
-from modemdiag.core.network_status  import overview_steps, cell_steps, parse_snapshot
+from modemdiag.core.network_status  import (
+    overview_steps, parse_snapshot, resolve_cell_profile, cell_steps,
+    cell_reporting_target, cell_reporting_steps, parse_operator_scan,
+)
 from modemdiag.core.ai_diagnostics  import diagnostic_context, execution_steps
 from modemdiag.ui.theme            import apply_theme
 
@@ -37,6 +40,7 @@ from modemdiag.ui.terminal_panel   import TerminalPanel
 from modemdiag.ui.command_panel    import CommandPanel
 from modemdiag.ui.automation_panel import AutomationPanel
 from modemdiag.ui.dashboard_panel  import DashboardPanel
+from modemdiag.ui.events_panel     import EventsPanel
 from modemdiag.ui.ai_panel         import AIDiagPanel
 
 from modemdiag import __version__
@@ -60,14 +64,16 @@ class MainWindow(QMainWindow):
         self._baudrate = 115200
         self._missing_port_scans = 0
         self._port_seen_in_scan = False
+        self._dashboard_continuation = None
+        self._dashboard_choice = "Auto"
+        self._request_serving_cell = False
+        self._cell_reporting_restore = None
         self._run_source = None
-        self._dashboard_results = []
-        self._dashboard_extended = False
         self._pending_suite = None
         self._manual_buffer = ""
         self._manual_timer = QTimer(self)
         self._manual_timer.setSingleShot(True)
-        self._manual_timer.setInterval(5000)
+        self._operator_scan_active = False
         self._manual_timer.timeout.connect(self._manual_finished)
 
         self._build_ui()
@@ -125,6 +131,8 @@ class MainWindow(QMainWindow):
 
         # Left: tabbed panels (Dashboard, Commands, Automation, AI Diag)
         self._dashboard      = DashboardPanel()
+        self._events_panel   = EventsPanel()
+        self._dashboard.observation.connect(self._events_panel.add_event)
         self._cmd_panel      = CommandPanel()
         self._auto_panel     = AutomationPanel()
         self._ai_panel       = AIDiagPanel(get_user_dir() / "ai-settings.json")
@@ -142,6 +150,7 @@ class MainWindow(QMainWindow):
         left_tabs.addTab(self._cmd_panel,  "AT Commands")
         left_tabs.addTab(self._auto_panel, "Automation")
         left_tabs.addTab(self._ai_panel, "★  AI Diag · Beta")
+        left_tabs.addTab(self._events_panel, "Events")
         splitter.addWidget(left_tabs)
         splitter.setStretchFactor(0, 0)  # left: don't grow on window resize
 
@@ -181,7 +190,8 @@ class MainWindow(QMainWindow):
 
     def _update_terminal_visibility(self, *_):
         current = self._tabs.currentWidget()
-        visible = (current._terminal_toggle.isChecked() if current in (self._dashboard, self._ai_panel) else True)
+        visible = (current._terminal_toggle.isChecked() if current in (self._dashboard, self._ai_panel)
+                   else current is not self._events_panel)
         if visible == (not self._terminal.isHidden()):
             return
         if not visible:
@@ -286,11 +296,13 @@ class MainWindow(QMainWindow):
         self._serial.connection_changed.connect(self._on_connection_changed)
 
         self._terminal.command_send_requested.connect(self._send_command)
+        self._events_panel.last_failure_requested.connect(self._read_last_failure)
         self._cmd_panel.command_triggered.connect(self._send_command)
 
         self._auto_panel.run_suite_requested.connect(self._start_suite)
         self._auto_panel.stop_requested.connect(self._stop_automation)
         self._dashboard.refresh_requested.connect(self._refresh_dashboard)
+        self._dashboard.serving_cell_requested.connect(lambda: self._refresh_dashboard(read_serving_cell=True))
         self._ai_panel.commands_requested.connect(self._run_ai_commands)
         self._ai_panel.stop_requested.connect(self._stop_ai_commands)
 
@@ -320,6 +332,9 @@ class MainWindow(QMainWindow):
             self._status_bar.showMessage(f"Connected: {port}  @  {baudrate}  |  Log: {self._log_path}")
 
     def _on_disconnect(self):
+        if self._cell_reporting_restore and self._runner.is_running:
+            self._status_bar.showMessage("Wait for registration reporting to be restored before disconnecting.")
+            return
         self._ai_panel.stop("Modem disconnected.", quiet=True)
         if self._auto_panel._running or (self._runner.is_running and self._run_source not in ("dashboard", "ai")):
             self._auto_panel._on_stop()
@@ -333,6 +348,7 @@ class MainWindow(QMainWindow):
 
     def _on_connection_changed(self, connected: bool):
         self._terminal.reset_rx_state()
+        self._events_panel.set_connected(connected)
         self._port_selector.set_connected(connected)
         self._dashboard.set_connected(connected)
         self._ai_panel.set_connected(connected)
@@ -343,6 +359,13 @@ class MainWindow(QMainWindow):
             self._conn_lbl.setText(f"● {self._serial.port_name}")
         else:
             self._pending_suite = None
+            self._dashboard_continuation = None
+            if self._cell_reporting_restore:
+                message = f"Registration reporting may need to be restored with {self._cell_reporting_restore}."
+                self._terminal.append_error(message)
+                self._logger.info(message)
+                self._cell_reporting_restore = None
+            self._operator_scan_active = False
             self._manual_timer.stop()
             self._manual_buffer = ""
             if self._auto_panel._running or (self._runner.is_running and self._run_source not in ("dashboard", "ai")):
@@ -377,6 +400,13 @@ class MainWindow(QMainWindow):
 
     # ── Data flow ──────────────────────────────────────────────────────────────
 
+    def _read_last_failure(self):
+        if self._runner.is_running or self._manual_timer.isActive() or self._ai_panel.is_controlling:
+            self._events_panel.status.setText("Wait for the current modem command before reading the last failure.")
+            return
+        self._events_panel.status.setText("Requested the modem’s last failure report (AT+CEER).")
+        self._send_command("AT+CEER")
+
     def _send_command(self, command: str):
         if self._release_guard.revoked:
             self._terminal.append_error(self._release_guard.message)
@@ -395,14 +425,25 @@ class MainWindow(QMainWindow):
                 "Not connected — select a port and click Connect first."
             )
             return
+        scan = command.strip().upper() == "AT+COPS=?"
+        if self._manual_timer.isActive() and (self._operator_scan_active or scan):
+            self._terminal.append_error("Wait for the current modem command to finish.")
+            return
+        self._operator_scan_active = scan
         self._manual_buffer = ""
-        self._manual_timer.start()
+        self._manual_timer.start(185000 if scan else 5000)
         ok, err = self._serial.send(command)
         if ok:
             self._logger.tx(command)
             self._terminal.append_tx(command)
+            if scan:
+                self._dashboard.show_operator_scan("Scanning for operators…")
+                self._dashboard.set_busy(True)
         else:
             self._manual_timer.stop()
+            self._operator_scan_active = False
+            if scan:
+                self._dashboard.show_operator_scan("Could not start the operator scan.")
             self._terminal.append_error(f"Send failed: {err}")
 
     def _on_step_started(self, idx: int, cmd: str, _desc: str):
@@ -416,16 +457,20 @@ class MainWindow(QMainWindow):
         self._terminal.append_tx(f"[{idx+1}] {cmd}")
 
     def _on_data_received(self, data: str):
+        self._events_panel.feed(data)
         self._logger.rx(data)
         self._terminal.append_rx_raw(data)
         self._runner.feed(data)
         if self._manual_timer.isActive():
             self._manual_buffer = (self._manual_buffer + data)[-65536:]
             complete, _ = complete_lines(self._manual_buffer)
-            if any(kind in (LineType.OK, LineType.ERROR, LineType.CME_ERROR, LineType.CMS_ERROR)
-                   or line in ("NO CARRIER", "BUSY", "NO ANSWER")
-                   for line, kind in split_lines(complete)):
-                self._manual_finished()
+            for line, kind in split_lines(complete):
+                if kind in (LineType.OK, LineType.ERROR, LineType.CME_ERROR, LineType.CMS_ERROR):
+                    self._manual_finished(line)
+                    break
+                if not self._operator_scan_active and line in ("NO CARRIER", "BUSY", "NO ANSWER"):
+                    self._manual_finished(line)
+                    break
 
     def _on_serial_error(self, error: str):
         self._logger.info(f"Serial error: {error}")
@@ -458,10 +503,21 @@ class MainWindow(QMainWindow):
         if self._run_source not in ("dashboard", "ai"):
             self._runner.stop()
             self._run_source = None
-            self._dashboard.set_busy(False, "Automation stopped · ready to refresh")
+            if not self._operator_scan_active:
+                self._dashboard.set_busy(False, "Automation stopped · ready to refresh")
 
-    def _manual_finished(self):
+    def _manual_finished(self, final=None):
         self._manual_timer.stop()
+        if self._operator_scan_active:
+            self._operator_scan_active = False
+            if final == "OK":
+                entries = parse_operator_scan(self._manual_buffer)
+                message = "Operator scan complete" if entries else "Operator scan returned no networks"
+                self._dashboard.show_operator_scan(message, entries)
+            else:
+                message = f"Operator scan failed ({final})" if final else "Operator scan timed out"
+                self._dashboard.show_operator_scan(message)
+            self._dashboard.set_busy(False)
         self._manual_buffer = ""
         if self._pending_suite is not None:
             steps, self._pending_suite = self._pending_suite, None
@@ -498,16 +554,20 @@ class MainWindow(QMainWindow):
             self._run_source = None
             self._dashboard.set_busy(False, "AI diagnostics stopped · ready to refresh")
 
-    def _refresh_dashboard(self):
+    def _refresh_dashboard(self, *, read_serving_cell=False):
         if self._release_guard.revoked or not self._serial.is_connected:
             return
-        if self._runner.is_running or self._pending_suite is not None or self._ai_panel.is_controlling:
+        if (self._runner.is_running or self._operator_scan_active or self._pending_suite is not None
+                or self._ai_panel.is_controlling):
             return
         if self._manual_timer.isActive():
             self._dashboard.set_busy(False, "Waiting for the manual command response · refresh again shortly")
             return
-        self._dashboard_results = []
-        self._dashboard_extended = False
+        self._dashboard_continuation = None
+        self._dashboard_choice = self._dashboard.profile_choice
+        self._request_serving_cell = read_serving_cell and self._dashboard_choice == "3GPP only"
+        if self._request_serving_cell:
+            self._dashboard._live.setChecked(False)
         self._run_source = "dashboard"
         self._dashboard.set_busy(True, "Refreshing modem information…")
         self._runner.run(overview_steps())
@@ -525,20 +585,57 @@ class MainWindow(QMainWindow):
             self._dashboard.set_busy(False, "AI diagnostic queries finished · ready to refresh")
             self._ai_panel.on_execution_finished(results)
         elif self._run_source == "dashboard":
-            self._dashboard_results.extend(results)
-            snapshot = parse_snapshot(self._dashboard_results)
-            if not self._dashboard_extended and self._pending_suite is None:
-                self._dashboard_extended = True
-                steps = cell_steps(snapshot)
-                if steps:
+            message = ""
+            if self._cell_reporting_restore:
+                base_results, _ = self._dashboard_continuation
+                _, read, restore = results
+                if not restore["success"]:
+                    message = f"Could not restore registration reporting · {self._cell_reporting_restore}"
+                    self._terminal.append_error(message)
+                elif not read["success"]:
+                    message = "Serving-cell query failed · registration reporting restored"
+                results = base_results + [read] if read["success"] else base_results
+                snapshot = parse_snapshot(results)
+                if not message and not snapshot.cells:
+                    message = "The modem did not report a serving-cell ID · registration reporting restored"
+                self._dashboard_continuation = None
+                self._cell_reporting_restore = None
+            elif self._dashboard_continuation is None:
+                snapshot = parse_snapshot(results)
+                profile = resolve_cell_profile(self._dashboard_choice, snapshot)
+                target = cell_reporting_target(snapshot) if self._request_serving_cell else None
+                if target:
+                    query, mode = target
+                    self._dashboard_continuation = (results, profile)
+                    steps = cell_reporting_steps(query, mode)
+                    self._cell_reporting_restore = steps[-1]["command"]
                     self._runner.run(steps)
                     return
+                steps = cell_steps(profile)
+                if steps and self._pending_suite is None:
+                    self._dashboard_continuation = (results, profile)
+                    self._runner.run(steps)
+                    return
+            else:
+                base_results, profile = self._dashboard_continuation
+                results = base_results + results
+                snapshot = parse_snapshot(results)
+                snapshot.cell_profile = profile
+                self._dashboard_continuation = None
             self._run_source = None
-            self._dashboard.show_snapshot(snapshot)
-            self._dashboard.set_busy(False)
+            no_response = results and all(
+                r["response"] == "TIMEOUT" or r["response"].startswith("SEND ERROR:") for r in results
+            )
+            if no_response:
+                self._dashboard.show_no_response()
+            else:
+                self._dashboard.show_snapshot(snapshot, profile_choice=self._dashboard_choice)
+                self._dashboard.set_busy(False, message)
             if self._pending_suite is not None:
                 steps, self._pending_suite = self._pending_suite, None
                 self._start_suite(steps)
+            elif not self._request_serving_cell and not no_response:
+                self._send_command("AT+COPS=?")
         else:
             self._run_source = None
             self._auto_panel.on_suite_finished(all_passed, results)
@@ -648,12 +745,13 @@ class MainWindow(QMainWindow):
             self, "How to Use ModemDiag",
             "<p><b>Connect:</b> choose a serial port and baud rate, then click Connect.</p>"
             "<p><b>Dashboard:</b> click Refresh for operator, radio, signal, SIM and CS/PS/IMS "
-            "registration. Live refreshes every ten seconds while the dashboard is visible, "
-            "pausing during automation and manual queries. Missing or unsupported information "
+            "registration. Live starts a refresh on a ten-second tick while the dashboard is visible and the modem is free. "
+            "Missing or unsupported information "
             "shows as Not reported. Cell details depend on the modem and registration settings.</p>"
             "<p><b>Explore the network:</b> click cells in the schematic or table for radio details. "
             "Select RSSI, RSRP, RSRQ or SINR above the history chart. Data contexts lists APNs, "
-            "activation and IP addresses; Network events records observed state and cell changes. "
+            "activation, bearer IDs, IP addresses, IMS servers and QoS when reported. "
+            "Network events records observed state and cell changes. "
             "The schematic does not locate towers. Terminal opens the AT traffic alongside the dashboard.</p>"
             "<p><b>AI Diag ★ Beta:</b> enter an API key and model, then Test AI connection. "
             "Chat only gives advice; Review &amp; run proposes commands; Auto diagnostics runs approved "
@@ -910,6 +1008,10 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def closeEvent(self, event):
+        if self._cell_reporting_restore and self._runner.is_running:
+            self._status_bar.showMessage("Wait for registration reporting to be restored before closing.")
+            event.ignore()
+            return
         self._ai_panel.stop("Application closing.", quiet=True)
         self._release_guard.stop()
         self._dashboard._timer.stop()

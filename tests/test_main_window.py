@@ -13,7 +13,7 @@ from PyQt6.QtGui import QColor
 from modemdiag.ui.theme import apply_theme, set_tooltip
 from modemdiag.ui import command_panel as cp, automation_panel as ap, main_window as mw
 from modemdiag.ui.port_selector import PortSelectorWidget
-from modemdiag.core.network_status import overview_steps, cell_steps, NOT_REPORTED, NetworkSnapshot, CellInfo, Measurement, DataContext
+from modemdiag.core.network_status import overview_steps, cell_steps, cell_reporting_steps, NOT_REPORTED, NetworkSnapshot, CellInfo, Measurement, DataContext
 from tests.release_policy_fixtures import policy_document, public_key, Ed25519PrivateKey
 
 APP = QApplication.instance() or QApplication([])
@@ -53,7 +53,7 @@ class MainWindowTests(unittest.TestCase):
         self.window._serial._port = Mock(is_open=True)
         self.window._on_connection_changed(True)
 
-    def _run_dashboard(self, responses, after_start=None):
+    def _run_dashboard(self, responses, after_start=None, *, read_serving_cell=False, live=False):
         """Exercise serial chunking and the real runner without hardware or delays."""
         loop = QEventLoop()
         watchdog = QTimer()
@@ -62,34 +62,77 @@ class MainWindowTests(unittest.TestCase):
         watchdog.start(2000)
 
         def respond(command):
-            response = responses.get(command, "ERROR") + "\r\n"
+            reply = responses.get(command, "ERROR")
+            response = (reply.pop(0) if isinstance(reply, list) else reply) + "\r\n"
             QTimer.singleShot(0, lambda: self.window._on_data_received(response[:-1]))
             QTimer.singleShot(1, lambda: self.window._on_data_received(response[-1:]))
             return True, None
 
-        def finished(*args):
-            if self.window._run_source is None:
-                # CR can complete a response before a separately queued LF.
+        settle = QTimer()
+        settle.setInterval(5)
+
+        def check_finished():
+            if not self.window._runner.is_running and not self.window._manual_timer.isActive():
+                settle.stop()
+                # Let the final LF through if the preceding CR completed the response.
                 QTimer.singleShot(2, loop.quit)
+
+        settle.timeout.connect(check_finished)
 
         def quick(steps):
             return [{**step, "delay_ms": 0, "timeout_ms": 100} for step in steps]
 
-        self.window._runner.suite_finished.connect(finished)
         try:
             with patch.object(mw, "overview_steps", return_value=quick(overview_steps())), \
-                    patch.object(mw, "cell_steps", side_effect=lambda snapshot: quick(cell_steps(snapshot))), \
+                    patch.object(mw, "cell_steps", side_effect=lambda profile: quick(cell_steps(profile))), \
+                    patch.object(mw, "cell_reporting_steps", side_effect=lambda *args: quick(cell_reporting_steps(*args))), \
                     patch.object(self.window._serial, "send", side_effect=respond) as send:
-                self.window._refresh_dashboard()
+                if read_serving_cell:
+                    self.window._dashboard._read_serving_cell.click()
+                elif live:
+                    self.window.show()
+                    APP.processEvents()
+                    self.window._dashboard._live.setChecked(True)
+                else:
+                    self.window._dashboard._refresh.click()
                 if after_start:
                     after_start()
+                settle.start()
                 loop.exec()
                 self.assertTrue(watchdog.isActive(), "Dashboard run did not finish")
                 self.assertFalse(self.window._runner.is_running)
                 return [call.args[0] for call in send.call_args_list]
         finally:
+            settle.stop()
             watchdog.stop()
-            self.window._runner.suite_finished.disconnect(finished)
+            if live:
+                self.window._dashboard._live.setChecked(False)
+
+    def test_events_tab_distinguishes_notifications_reads_and_polled_changes(self):
+        self._connect_fake_modem()
+        events = self.window._events_panel
+        self.assertEqual(self.window._tabs.widget(4), events)
+        with patch.object(self.window._serial, "send") as send:
+            self.window._on_data_received('+CERE')
+            self.window._on_data_received('G: 3,"00AA","0123",7,0,15\r\n+CEREG: 0,1\r')
+            self.window._on_data_received('\n+CGEV: NW DETACH\n+CSCON: 0\nOK\n')
+            self.window._dashboard.show_snapshot(NetworkSnapshot(operator="Example"))
+            self.window._tabs.setCurrentWidget(events)
+            send.assert_not_called()
+        rows = [[events.table.item(row, col).text() for col in (1, 2, 3)]
+                for row in range(events.table.rowCount())]
+        self.assertEqual(rows[0], ["Notification", "LTE · Registration denied · reject cause 15",
+                                  '+CEREG: 3,"00AA","0123",7,0,15'])
+        self.assertEqual(rows[1][0], "AT read")
+        self.assertEqual(rows[2][1], "Packet service · NW DETACH")
+        self.assertEqual(rows[3][1], "Signalling connection · Idle")
+        self.assertEqual(rows[4], ["Dashboard poll", "Operator: Example", ""])
+        events.feed("+CGE")
+        events.set_connected(False)
+        self.assertEqual(events.table.rowCount(), 5)
+        events.set_connected(True)
+        events.feed("V: NW DETACH\r")
+        self.assertEqual(events.table.rowCount(), 0)
 
     def test_dashboard_is_the_first_tab_and_requires_a_connection(self):
         tabs = self.window._tabs
@@ -100,39 +143,216 @@ class MainWindowTests(unittest.TestCase):
         self.assertIn("AI Diag", tabs.tabText(3))
         self.assertIn("★", tabs.tabText(3))
         self.assertIn("Beta", tabs.tabText(3))
+        self.assertEqual(tabs.count(), 5)
         self.assertFalse(self.window._dashboard._refresh.isEnabled())
         with patch.object(self.window._serial, "send") as send:
             self.window._refresh_dashboard()
         send.assert_not_called()
 
-    def test_dashboard_refresh_handles_chunks_and_vendor_cells_without_editing_automation(self):
+    def test_dashboard_refresh_uses_only_standard_queries_for_every_manufacturer(self):
         self._connect_fake_modem()
         automation = self.window._auto_panel
         automation._load({"name": "Keep this suite", "steps": [{"command": "AT+KEEP"}]})
         before = automation._status_lbl.text()
-        sent = self._run_dashboard({
-            "ATI": "Quectel\r\nRM520N-GL\r\nOK",
-            "AT+CSQ": "+CSQ: 23,99\r\nOK",
-            "AT+CPIN?": "+CPIN: READY\r\nOK",
-            "AT+COPS?": '+COPS: 0,0,"Example Mobile",7\r\nOK',
-            "AT+CIREG?": "+CIREG: 0,1\r\nOK",
-            'AT+QENG="servingcell"': '+QENG: "servingcell","NOCONN","LTE","FDD",001,01,1234567,123,1650,3,5,5,1234,-91,-10,-67,16,9,230,-\r\nOK',
-            'AT+QENG="neighbourcell"': '+QENG: "neighbourcell intra","LTE",1650,124,-12,-99,-70,0,37,7,16,6,44\r\nOK',
-        })
+        allowed = {"AT+CGMI", "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+COPS?", "AT+CSQ", "AT+CESQ",
+                   "AT+CREG?", "AT+CGREG?", "AT+CEREG?", "AT+C5GREG?", "AT+CGATT?", "AT+CIREG?",
+                   "AT+CFUN?", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR", "AT+COPS=?",
+                   "AT+CGCONTRDP", "AT+CGDSCONT?", "AT+CGSCONTRDP", "AT+CGEQOSRDP",
+                   "AT+C5GQOSRDP", "AT+CSCON?"}
+        first_sequence = None
         dashboard = self.window._dashboard
-        self.assertEqual(dashboard._operator.text(), "Example Mobile")
-        self.assertEqual(dashboard._services["IMS"].text(), "Registered")
-        self.assertEqual(dashboard._signals["RSSI"].text(), "-67 dBm")
-        self.assertEqual(dashboard._cells.rowCount(), 2)
-        self.assertIn('AT+QENG="neighbourcell"', sent)
-        self.assertEqual(automation._table.item(0, 0).text(), "AT+KEEP")
-        self.assertEqual(automation._status_lbl.text(), before)
-        self.assertTrue(dashboard._refresh.isEnabled())
-        self.assertIn("AT+CSQ", self.window._terminal._output.toPlainText())
-        self._run_dashboard({})
+        dashboard._profile.setCurrentText("3GPP only")
+        for manufacturer, model in (("Quectel", "RM520N-GL"), ("Fibocom", "FM350-GL"),
+                                    ("SIMCom", "SIM7600"), ("Unknown", "Other modem")):
+            with self.subTest(manufacturer=manufacturer):
+                sent = self._run_dashboard({
+                    "AT+CGMI": manufacturer + "\r\nOK",
+                    "AT+CGMM": model + "\r\nOK",
+                    "AT+CGMR": "1.2\r\nOK",
+                    "AT+CSQ": "+CSQ: 23,99\r\nOK",
+                    "AT+CPIN?": "+CPIN: READY\r\nOK",
+                    "AT+COPS?": '+COPS: 0,0,"Example Mobile",7\r\nOK',
+                    "AT+CIREG?": "+CIREG: 0,1\r\nOK",
+                    "AT+CEREG?": '+CEREG: 2,1,"1234","1234567",7\r\nOK',
+                })
+                self.assertEqual(set(sent), allowed)
+                self.assertEqual(len(sent), len(allowed))
+                if first_sequence is None:
+                    first_sequence = sent
+                self.assertEqual(sent, first_sequence)
+                self.assertEqual(dashboard._operator.text(), "Example Mobile")
+                self.assertIn(model, dashboard._device.text())
+                self.assertEqual(dashboard._services["IMS"].text(), "Registered")
+                self.assertEqual(dashboard._signals["RSSI"].text(), "-67 dBm")
+                self.assertEqual(dashboard._cells.rowCount(), 1)
+                self.assertIn("1234567", dashboard._selection_meta.text())
+                self.assertIn("Neighbour cells are not available", dashboard._neighbour_note.text())
+                self.assertEqual(automation._table.item(0, 0).text(), "AT+KEEP")
+                self.assertEqual(automation._status_lbl.text(), before)
+                self.assertTrue(dashboard._refresh.isEnabled())
+                self.assertIn("AT+CSQ", self.window._terminal._output.toPlainText())
+        self._run_dashboard({"AT+CEREG?": "+CEREG: 0,1\r\nOK"})
         self.assertEqual(dashboard._signals["RSSI"].text(), NOT_REPORTED)
         self.assertEqual(dashboard._cells.rowCount(), 0)
         self.assertEqual(dashboard._services["IMS"].text(), NOT_REPORTED)
+        self.assertEqual(dashboard._cell_note.text(), "Serving cell identity not reported")
+        self.assertIn("Use Read serving cell", dashboard._selection_meta.text())
+
+    def test_radio_without_cell_id_and_operator_in_cell_details(self):
+        self._connect_fake_modem()
+        p = self.window._dashboard
+        replies = {"AT+COPS?": '+COPS: 0,0,"Example Mobile",7\r\nOK',
+                   "AT+CEREG?": "+CEREG: 0,5\r\nOK"}
+        self._run_dashboard(replies)
+        self.assertEqual(p._cells.rowCount(), 0)
+        self.assertIn("LTE · Example Mobile", p._selection_title.text())
+        p._profile.setCurrentText("Quectel")
+        self._run_dashboard({**replies,
+            'AT+QENG="servingcell"': '+QENG: "servingcell","NOCONN","LTE","FDD",001,01,1234,12,1650,3,5,5,ABCD,-92,-12,-66,10,24\r\nOK',
+            'AT+QENG="neighbourcell"': '+QENG: "neighbourcell intra","LTE",1650,13,-12,-97,-70,0\r\nOK'})
+        self.assertEqual(p._cells.item(0, 2).text(), "Example Mobile (PLMN 00101)")
+        self.assertEqual(p._cells.item(1, 2).text(), NOT_REPORTED)
+        p._select_cell(1)
+        self.assertIn("Operator: Not reported", p._selection_meta.text())
+
+    def test_standard_serving_cell_read_restores_the_previous_mode(self):
+        self._connect_fake_modem()
+        panel = self.window._dashboard
+        panel._profile.setCurrentText("3GPP only")
+        idle_reply = "+CEREG: 0,5\r\nOK"
+        replies = {"AT+CEREG?": idle_reply, "AT+COPS?": '+COPS: 0,0,"Example",7\r\nOK'}
+        initial = self._run_dashboard(replies)
+        self.assertEqual(initial, [step["command"] for step in overview_steps()] + ["AT+COPS=?"])
+        self.assertFalse(panel._read_serving_cell.isHidden())
+        for detail, rows in (('+CEREG: 2,5,"1234","00123456",7\r\nOK', 1), ("ERROR", 0)):
+            with self.subTest(detail=detail):
+                sent = self._run_dashboard({
+                    **replies,
+                    "AT+CEREG?": [idle_reply, detail],
+                    "AT+CEREG=2": "OK",
+                    "AT+CEREG=0": "OK",
+                }, read_serving_cell=True)
+                self.assertEqual(sent, initial[:-1] + ["AT+CEREG=2", "AT+CEREG?", "AT+CEREG=0"])
+                self.assertEqual(panel._cells.rowCount(), rows)
+                if rows:
+                    self.assertEqual(panel._snapshot.cells[0].cell_id, "00123456")
+                else:
+                    self.assertIn("reporting restored", panel._status.text())
+                self._run_dashboard(replies)
+
+    def test_refresh_and_live_show_operator_results_separately(self):
+        self._connect_fake_modem()
+        panel = self.window._dashboard
+        panel._profile.setCurrentText("3GPP only")
+        replies = {
+            "AT+COPS?": '+COPS: 0,0,"Current operator",7\r\nOK',
+            "AT+COPS=?": '+COPS: (1,"Detected operator","NET","00101",7)\r\nOK',
+        }
+        for live in (False, True):
+            with self.subTest(live=live):
+                sent = self._run_dashboard(replies, live=live)
+                self.assertEqual(sent.count("AT+COPS=?"), 1)
+                self.assertEqual(panel._operator.text(), "Current operator")
+                self.assertEqual(panel._operators.item(0, 0).text(), "Detected operator")
+                self.assertEqual(panel._cells.rowCount(), 0)
+                self.assertIn("AT+COPS=?", self.window._terminal._output.toPlainText())
+                self.assertIn("+COPS: (1,", self.window._terminal._output.toPlainText())
+
+    def test_operator_scan_reserves_serial_until_final_result(self):
+        self._connect_fake_modem()
+        with patch.object(self.window._serial, "send", return_value=(True, None)) as send:
+            self.window._send_command("at+cops=?")
+            self.assertGreaterEqual(self.window._manual_timer.interval(), 180000)
+            self.window._send_command("AT+CSQ")
+            self.window._refresh_dashboard()
+            send.assert_called_once_with("at+cops=?")
+            self.window._on_data_received("NO CARRIER\r\n")
+            self.assertTrue(self.window._manual_timer.isActive())
+            self.window._on_data_received('+COPS: (2,"Example, Mobile (LTE)","EX","00101",')
+            self.window._on_data_received('7),(1,"Example GSM","","00101",0),\r\n')
+            self.window._on_data_received('(3,"Other","OTH","00102"),,(0,1,2,3,4),(0,1,2)\r\nOK\r\n')
+            table = self.window._dashboard._operators
+            rows = {tuple(table.item(row, col).text() for col in range(5)) for row in range(table.rowCount())}
+            self.assertEqual(rows, {
+                ("Example, Mobile (LTE)", "EX", "00101", "LTE", "Current"),
+                ("Example GSM", NOT_REPORTED, "00101", "GSM", "Available"),
+                ("Other", "OTH", "00102", NOT_REPORTED, "Forbidden"),
+            })
+            self.window._send_command("AT+CSQ")
+            self.assertEqual(self.window._manual_timer.interval(), 5000)
+            self.assertEqual(send.call_count, 2)
+
+    def test_silent_refresh_keeps_last_readings_until_disconnect(self):
+        self._connect_fake_modem()
+        panel = self.window._dashboard
+        self._run_dashboard({"AT+COPS?": '+COPS: 0,0,"Example Mobile",7\r\nOK'})
+        self.window._run_source = "dashboard"
+        self.window._on_suite_finished(False, [
+            {"command": "AT+COPS?", "response": "TIMEOUT", "success": False},
+            {"command": "AT+CSQ", "response": "SEND ERROR: port closed", "success": False},
+        ])
+        self.assertEqual(panel._operator.text(), "Example Mobile")
+        self.assertEqual(len(panel._history.samples), 1)
+        self.assertIn("showing readings from", panel._status.text())
+        self.assertTrue(panel._refresh.isEnabled())
+        self.window._on_connection_changed(False)
+        self.assertEqual(panel._operator.text(), NOT_REPORTED)
+
+    def test_auto_and_manual_profiles_query_one_vendor_after_3gpp(self):
+        self._connect_fake_modem()
+        panel = self.window._dashboard
+        base = [step["command"] for step in overview_steps()]
+        serving = 'AT+QENG="servingcell"'
+        neighbour = 'AT+QENG="neighbourcell"'
+        fibocom = "AT+GTCCINFO?"
+        replies = {
+            "AT+CEREG?": '+CEREG: 2,1,"1234","1234567",7\r\nOK',
+            neighbour: '+QENG: "neighbourcell intra","LTE",1650,124,-12,-99,-70,0,37,7,16,6,44\r\nOK',
+            fibocom: '+GTCCINFO:\r\n2,4,001,01,4660,7654321,1650,124,20,48,48,15\r\nOK',
+        }
+        self.assertEqual(panel.profile_choice, "Auto")
+        for choice, vendor, model, extra in (
+                ("Auto", "Quectel Wireless Solutions", "RM520N", [serving, neighbour]),
+                ("Auto", "Fibocom", "FM350-GL", [fibocom]),
+                ("Auto", "Fibocom", "FM160", []),
+                ("Auto", "Unknown", "FM350-GL", []),
+                ("Auto", "", "", []),
+                ("Quectel", "", "", [serving, neighbour]),
+                ("Fibocom FM350", "Quectel", "RM520N", [fibocom])):
+            with self.subTest(choice=choice, vendor=vendor, model=model):
+                panel._profile.setCurrentIndex(panel._profile.findData(choice))
+                observations = dict(replies)
+                if vendor:
+                    observations.update({"AT+CGMI": vendor + "\r\nOK", "AT+CGMM": model + "\r\nOK"})
+                sent = self._run_dashboard(observations)
+                self.assertEqual(sent, base + extra + ["AT+COPS=?"])
+                self.assertEqual({cell.role for cell in panel._snapshot.cells},
+                                 {"Serving", "Neighbour"} if extra else {"Serving"})
+                self.assertIn(panel._snapshot.cell_profile, panel._status.text())
+        self._run_dashboard({"AT+CEREG?": replies["AT+CEREG?"]})
+        self.assertEqual([cell.cell_id for cell in panel._snapshot.cells], ["1234567"])
+        self.assertIn(fibocom, panel._snapshot.unavailable)
+        self.window._on_connection_changed(False)
+        self.assertEqual(panel._profile.itemText(0), "Auto")
+        self.assertEqual(panel.profile_choice, "Fibocom FM350")
+
+    def test_manual_profile_can_be_selected_before_connect_and_during_refresh(self):
+        panel = self.window._dashboard
+        self.assertTrue(panel._profile.isEnabled())
+        panel._profile.setCurrentText("Quectel")
+        self._connect_fake_modem()
+        self.assertEqual(panel.profile_choice, "Quectel")
+
+        def choose_generic():
+            self.assertTrue(panel._profile.isEnabled())
+            panel._profile.setCurrentText("3GPP only")
+
+        sent = self._run_dashboard({"AT+CGMI": "Quectel\r\nOK"}, after_start=choose_generic)
+        self.assertIn('AT+QENG="servingcell"', sent)
+        self.assertIn("Manual · Quectel", panel._status.text())
+        self.assertEqual(panel._profile.itemText(0), "Auto (Quectel)")
+        self.assertEqual(panel.profile_choice, "3GPP only")
+        self.assertNotIn('AT+QENG="servingcell"', self._run_dashboard({}))
 
     def test_dashboard_blocks_manual_sends_and_hands_over_to_queued_automation(self):
         self._connect_fake_modem()
@@ -142,10 +362,10 @@ class MainWindowTests(unittest.TestCase):
             self.window._start_suite(steps)
             steps[0]["command"] = "AT+EDITED_AFTER_START"
             self.assertIsNotNone(self.window._pending_suite)
-        sent = self._run_dashboard({"ATI": "Quectel\r\nRM520N\r\nOK", "AT+AUTOMATED": "OK"}, start_automation)
+        sent = self._run_dashboard({"AT+CGMI": "Quectel\r\nOK", "AT+AUTOMATED": "OK"}, start_automation)
         self.assertEqual(sent[-1], "AT+AUTOMATED")
         self.assertNotIn("AT+MANUAL", sent)
-        self.assertNotIn('AT+QENG="servingcell"', sent)
+        self.assertEqual(sent[:-1], [step["command"] for step in overview_steps()])
         self.assertIsNone(self.window._pending_suite)
         self.assertTrue(self.window._dashboard._refresh.isEnabled())
 
