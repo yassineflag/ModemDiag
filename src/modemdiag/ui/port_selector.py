@@ -210,23 +210,22 @@ class PortSelectorWidget(QWidget):
         elif prev:
             self._port_combo.setEditText(prev)
 
+        self._select_at_port()
         self._port_combo.blockSignals(False)
 
     def _on_ports_classified(self, classified: dict):
-        """
-        Called every ~2 s with {'at': '/dev/ttyUSB3', 'nmea': ..., ...}.
-        Update type map and auto-select the AT port if nothing selected yet.
-        """
+        """Keep the detected roles even when the port list has not arrived yet."""
         self._known_types = {v: k for k, v in classified.items() if v}
+        self._select_at_port()
 
-        at_port = classified.get("at")
-        if at_port and not self._connected:
-            current = self._port_combo.currentData() or self._port_combo.currentText()
-            # Only auto-select if nothing useful is chosen yet
-            if not current or not self._port_user_selected:
-                idx = self._port_combo.findData(at_port)
-                if idx >= 0:
-                    self._port_combo.setCurrentIndex(idx)
+    def _select_at_port(self):
+        if self._connected or (self._port_user_selected and self.selected_port()):
+            return
+        at_port = next((device for device, role in self._known_types.items() if role == "at"), None)
+        if at_port:
+            index = self._port_combo.findData(at_port)
+            if index >= 0:
+                self._port_combo.setCurrentIndex(index)
 
     # ── Fallback simple refresh (when PortDetector unavailable) ───────────────
 
@@ -258,8 +257,8 @@ class PortSelectorWidget(QWidget):
             # Trigger a one-shot scan on a thread
             threading.Thread(
                 target=lambda: (
-                    self._detector.all_ports_signal.emit(self._detector._all()),
                     self._detector.ports_updated.emit(self._detector._scan()),
+                    self._detector.all_ports_signal.emit(self._detector._all()),
                 ),
                 daemon=True,
             ).start()
@@ -367,11 +366,12 @@ class PortSelectorWidget(QWidget):
         self._auto_btn.setText("Scanning…")
         baud = self.selected_baud()
         params = self.selected_flow_params()
+        port_types = self._known_types.copy()
 
         def _detect():
             from modemdiag.core.serial_manager import SerialManager
             allowed = lambda: not self._closing and generation == self._probe_generation and self._operation_allowed()
-            found = SerialManager.auto_detect_at_port(allowed, baud, **params)
+            found = SerialManager.auto_detect_at_port(allowed, baud, port_types=port_types, **params)
             if not self._closing:
                 self._auto_detect_done.emit((generation, found))
 

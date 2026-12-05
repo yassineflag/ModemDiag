@@ -49,6 +49,22 @@ class SerialReleaseLockTests(unittest.TestCase):
             self.assertIsNone(SerialManager.auto_detect_at_port(allowed))
         port.return_value.write.assert_not_called()
 
+    def test_probe_prefers_at_and_skips_classified_diagnostic_and_nmea_ports(self):
+        devices = [{"device": f"COM{index}"} for index in range(1, 5)]
+        roles = {"COM1": "dm", "COM2": "nmea", "COM4": "at"}
+        probed = []
+        first, fallback = Mock(), Mock()
+        first.in_waiting = fallback.in_waiting = 4
+        first.read.return_value = b"ERROR\r\n"
+        fallback.read.return_value = b"OK\r\n"
+        for peer in (first, fallback):
+            peer.open.side_effect = lambda peer=peer: probed.append(peer.port)
+        with patch.object(SerialManager, "list_ports", return_value=devices), \
+                patch("modemdiag.core.serial_manager.serial.Serial", side_effect=[first, fallback]), \
+                patch("modemdiag.core.serial_manager.time.sleep"):
+            self.assertEqual(SerialManager.auto_detect_at_port(port_types=roles), "COM3")
+        self.assertEqual(probed, ["COM4", "COM3"])
+
     def test_noncellular_at_module_can_be_detected_without_ati_support(self):
         with patch.object(SerialManager, 'list_ports', return_value=[{'device':'COM7'}]), \
                 patch('modemdiag.core.serial_manager.serial.Serial') as port, \

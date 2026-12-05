@@ -165,6 +165,12 @@ class PortSelectionTests(unittest.TestCase):
         self.selector._port_combo.setEditText("COM8")
         self.assertEqual(self.selector.selected_port(), "COM8")
 
+    def test_at_port_selected_when_classification_precedes_first_port_list(self):
+        self.selector._usb_only = False
+        self.selector._on_ports_classified({"dm": "/dev/ttyUSB0", "at": "/dev/ttyUSB3"})
+        self.selector._on_all_ports(["/dev/ttyUSB0", "/dev/ttyUSB3"])
+        self.assertEqual(self.selector.selected_port(), "/dev/ttyUSB3")
+
     def test_selected_port_survives_polling_and_classification(self):
         from PyQt6.QtTest import QTest
         self.selector._usb_only = False

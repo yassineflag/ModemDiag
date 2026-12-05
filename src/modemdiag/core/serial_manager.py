@@ -123,7 +123,8 @@ class SerialManager(QObject):
         return sorted(result, key=lambda x: x["device"])
 
     @staticmethod
-    def auto_detect_at_port(operation_allowed=None, baudrate=115200, line_ending="CR", **settings) -> str | None:
+    def auto_detect_at_port(operation_allowed=None, baudrate=115200, line_ending="CR", *,
+                            port_types=None, **settings) -> str | None:
         """
         Probe available ports with ATI, then AT for non-cellular AT modules.
         Returns the first port whose response looks like a modem.
@@ -131,13 +132,17 @@ class SerialManager(QObject):
         allowed = operation_allowed or (lambda: True)
         if not allowed():
             return None
-        candidates = SerialManager.list_ports()
+        port_types = port_types or {}
+        candidates = sorted(SerialManager.list_ports(),
+                            key=lambda info: port_types.get(info["device"]) != "at")
         keywords   = ("OK", "QUECTEL", "SIERRA", "FIBOCOM",
                        "UBLOX", "U-BLOX", "TELIT", "SIMCOM", "NORDIC", "ESP-AT",
                        "MANUFACTURER", "MODEL", "REVISION")
         for info in candidates:
             if not allowed():
                 return None
+            if port_types.get(info["device"]) in ("dm", "nmea"):
+                continue
             s = None
             try:
                 s = serial.Serial(port=None, baudrate=baudrate, timeout=0.2, write_timeout=1,
