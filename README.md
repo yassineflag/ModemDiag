@@ -1,8 +1,9 @@
 # ModemDiag
 
-Version **1.2**
+Version **1.3**
 
-See [what changed from v1.1 to v1.2](docs/CHANGELOG.md), including the CRLF → CR default
+See the [v1.3 release notes](docs/CHANGELOG.md#13--linux-x86_64-2026-12-05) for the latest changes.
+The [v1.2 notes](docs/CHANGELOG.md#12--linux-and-windows-2026-11-23--2026-11-24) cover the CRLF → CR default
 command-ending change and the Windows folder-bundle instructions.
 
 **An open-source AT command tester and diagnostic tool for cellular modems (LTE / 5G / NB-IoT / GNSS).**
@@ -38,7 +39,7 @@ for their contributions and testing of ModemDiag.
 ## Features
 
 - **Smart port detection**: polls for USB modems and labels each port by role (`AT`, `PPP`, `NMEA`, `DM`) using sysfs on Linux and the registry on Windows. The AT port is selected automatically, and an *Auto-Detect* button probes ports with `ATI`.
-- **Dashboard**: a full-width radio overview with an interactive serving/neighbour cell diagram, signal history, operator/PLMN, bands, channel, duplex and RRC state where reported. Includes RSSI/RSRP/RSRQ/SINR, SIM and CS/PS/LTE/5G/IMS registration, APN/IP data contexts and a session event feed. Click **Refresh** or enable **Live · 10 s**; **Terminal** opens the AT traffic beside the dashboard. Missing information is labelled **Not reported**.
+- **Dashboard**: a full-width radio overview using standard 3GPP queries for every manufacturer, with an interactive serving-cell diagram, signal history, operator/PLMN, SIM and CS/PS/LTE/5G/IMS registration, APN/IP data contexts and a session event feed. Serving cell IDs and area codes appear when returned by registration queries; supported vendor profiles can add neighbours, PCI, band and channel details. Click **Refresh** or enable **Live · 10 s**; **Terminal** opens the AT traffic beside the dashboard. Missing information is labelled **Not reported**.
 - **AT terminal**: colour-coded output (OK / ERROR / URC / data), timestamps, command history (↑ / ↓), and the modem's echo is hidden.
 - **Command library**: 380+ entries grouped by function (Identity, SIM, Network, Data, TCP/IP, PSM/NTN, GNSS, SMS, Calls, IoT/Cloud, …)
   - 3GPP commands (blue) plus vendor-specific commands (amber) for **Quectel, Fibocom, Sierra Wireless, u-blox, Telit, SIMCom, Nordic and Espressif ESP-AT**
@@ -56,7 +57,7 @@ for their contributions and testing of ModemDiag.
 - **Licenses**: Help → Licenses shows licensing, warranty and support information, full release notices,
   and a link to matching source. Issues and licensing concerns can be reported through GitHub Issues.
 
-![ModemDiag — interactive cell landscape and LTE / 5G NSA signal history](docs/dashboard.png)
+![ModemDiag — standard serving-cell overview and LTE signal history](docs/dashboard.png)
 
 [View the dashboard in the light theme](docs/dashboard-light.png).
 
@@ -124,9 +125,9 @@ dependency-source records under `modemdiag/release/<platform>/`.
 
 For a Linux x86_64 and Windows x64 release, publish exactly these three downloads together:
 
-- `ModemDiag-1.2-linux-x86_64.zip`
-- `ModemDiag-1.2-windows-x64.zip`
-- `ModemDiag-1.2-source.zip`
+- `ModemDiag-1.3-linux-x86_64.zip`
+- `ModemDiag-1.3-windows-x64.zip`
+- `ModemDiag-1.3-source.zip`
 
 A single-platform build initially puts only that platform's records in its source ZIP. To prepare
 the shared source ZIP, first save/extract each platform's generated source ZIP in a separate ignored
@@ -144,7 +145,7 @@ until publication; the individual build metadata directory is reused by subseque
 the output platform list and publish the final source ZIP beside both binary ZIPs, with clear source
 links and checksums in the release description. Keep the required dependency sources available too.
 The standalone executable remains beside the ZIPs for local use; obsolete generated binary archives
-for the same platform are cleaned after a successful build.
+for the same platform in that checkout are cleaned after a successful build.
 
 The first release build downloads dependency sources to collect their notices; later builds reuse
 `local-ignored/cache/`. They are not copied into the release ZIP. Set `MODEMDIAG_SOURCE_CACHE` to choose the
@@ -369,32 +370,60 @@ manual reconnect and a fresh `AT` response. General tests use synthetic devices 
 pseudo-terminals; Windows USB drivers and modem-specific behavior still need hardware verification.
 
 1. Plug in the modem, pick the port (the AT port is pre-selected when detected), set the baud rate (usually 115200), then click **Connect**.
-2. **Dashboard tab**: click **Refresh** for the radio overview. Click a cell in the diagram or table to inspect its identity, band, channel, area, PLMN and reported measurements. Choose a metric above the signal chart. **Live · 10 s** polls while this tab is visible and pauses during manual commands and automation. **Terminal** opens AT traffic beside the dashboard; queries and responses are also written to the session log.
-3. **AT Commands tab**: choose the vendor and optional model/firmware profile, then click a command. Buttons marked ⚙ take parameters. Right-click a button to edit it, remove it or add it to Favourites.
+2. **Dashboard tab**: click **Refresh** for the radio overview. Click a cell in the diagram or table to inspect its reported identity and area code. Choose a metric above the signal chart. **Live · 10 s** polls while this tab is visible and pauses during manual commands and automation. **Terminal** opens AT traffic beside the dashboard; queries and responses are also written to the session log.
+3. **AT Commands tab**: choose the vendor and optional model/firmware profile, then click a command. The sidebar shows categories with commands for the current profile. A muted amber dot marks categories containing manufacturer-specific commands. Use **+** to add a command to an empty category. Buttons marked ⚙ take parameters. Right-click a button to edit it, remove it or add it to Favourites.
 4. **Automation tab**: select a suite and click **▶ Run**. Select a step to edit *Expect*, *Match*, *Timeout*, *Delay* and *On Failure*. Expand **Completion / payload** for asynchronous responses or raw input, then click **💾 Save**.
 5. **AI Diag ★ Beta tab**: configure an AI provider, enter your API key and model ID, then click **Test AI connection**. Describe the issue and choose chat, reviewed commands or automatic read diagnostics. See the [AI setup and controls](#ai-diag--beta) below.
-6. Type any AT command in the terminal at the bottom right and press Enter.
+6. **Events tab**: see the last 500 timestamped registration, signalling connection, IMS, packet service and modem error reports received on the AT port, alongside changes observed by Dashboard refreshes. The tab listens in the background using the modem’s current reporting settings. Reconnecting starts a fresh timeline.
+7. Type any AT command in the terminal at the bottom right and press Enter.
 
-The dashboard uses read queries and leaves registration reporting and operator selection unchanged.
-IMS is read with `AT+CIREG?`; an unsupported query shows **Not reported**, independently of LTE/5G
-registration. A numeric operator response is displayed as its **PLMN** code. Standard serving-cell
-details depend on the modem's existing registration reporting settings. Additional cell queries are
-selected from `ATI`: Quectel `QENG` (LTE/5G serving and LTE neighbour layouts) and Fibocom FM350
-`GTCCINFO` (UMTS/LTE/NR layouts). Other models retain the standard overview; vendor formats that
-cannot be decoded remain visible in the terminal. The dashboard does not run an operator scan.
+The dashboard uses the same standard 3GPP read queries for every modem and leaves registration
+reporting and operator selection unchanged. Identity uses `CGMI`, `CGMM` and `CGMR`; operator and
+signal reads use `COPS?`, `CSQ` and `CESQ`. Registration uses `CREG?`, `CGREG?`, `CEREG?` and
+`C5GREG?`. IMS is read with `CIREG?`; an unsupported query shows **Not reported**, independently
+of LTE/5G registration. A numeric operator response is displayed as its **PLMN** code.
+
+**Cell profile** starts in **Auto** when the app opens. After the standard reads, Auto uses
+the reported manufacturer to select Quectel (`QENG`) or, for a Fibocom FM350 model, `GTCCINFO?`.
+The Auto option shows the detected profile after a refresh, for example **Auto (Quectel)**.
+The status line shows the profile used for the readings on screen. An unknown identity or unsupported
+model uses **3GPP only**. Select **Quectel** or **Fibocom FM350** manually to override identification
+for the next refresh, or choose **3GPP only** to use registration replies alone. You can choose a profile before connecting or
+during a refresh. It takes effect on the next manual or live refresh and persists across reconnects
+until you change it or close the app.
+
+**Refresh** and **Live** read the current operator with `AT+COPS?` and then scan available
+networks with `AT+COPS=?`. The **Operators** tab shows the reported names, PLMN, access technology,
+and availability. The **Cells** tab shows serving and neighbour cell details. A scan can occupy the
+serial port for several minutes, so Live starts the next refresh on a ten-second tick when the
+modem is free. Open **Terminal** to see both commands and their responses.
+Quectel LTE serving-cell records include a PLMN. Its LTE neighbour records can omit that field,
+in which case the cell operator appears as **Not reported**.
+
+Registration replies can supply a serving-cell ID and TAC/LAC, depending on reporting mode and
+firmware. In **3GPP only** mode, **Read serving cell** temporarily requests detailed registration
+reporting, reads the cell ID and area if the modem supplies them, then restores the previous
+reporting mode. It pauses live refresh so you can inspect the result. Vendor replies can add
+neighbouring cells and per-cell measurements. If a vendor query
+fails, the dashboard still shows the available 3GPP readings.
 An automation started during a refresh waits for the active query sequence before running.
 
 Signal decoding follows [3GPP TS 27.007](https://www.etsi.org/deliver/etsi_ts/127000_127099/127007/18.06.00_60/ts_127007v180600p.pdf).
 Quantized readings show an estimate (`≈`) or a measurement limit (`<`, `≥`); each cell row's tooltip
-includes the original response. Cell positions form a schematic, without geographic coordinates or
-distance estimates. Solid lines identify serving cells and dotted lines identify reported neighbours.
-The comparison note only compares RSRP on the same radio technology and channel.
+includes the original modem response. Overview signal readings are not assigned to individual
+cells. Cell positions form a schematic, without geographic coordinates or distance estimates.
+The diagram represents reported radio cells, rather than physical antennas or tower locations.
 
 Signal history retains the last 120 refreshes for this connection, with gaps for missing readings.
 The event feed records observed operator, radio, registration, serving-cell and data-context changes;
 polling can miss changes between refreshes. **Data contexts** lists APNs, activation state, protocol
-and reported IPv4/IPv6 addresses, using `CGDCONT?`, `CGACT?` and `CGPADDR` read queries. An IP address
-alone does not verify Internet access. History is cleared on disconnect/reconnect and is not saved.
+and reported IPv4/IPv6 addresses, using `CGDCONT?`, `CGACT?` and `CGPADDR` read queries.
+`CGCONTRDP` adds active bearer IDs, gateways, DNS, P-CSCF addresses and the IMS signalling flag
+when reported. `CGDSCONT?` and `CGSCONTRDP` show secondary contexts and their parent CIDs.
+`CGEQOSRDP` and `C5GQOSRDP` add the QoS the modem reports. The Radio card reads signalling state
+with `CSCON?`. IMS capabilities appear when `CIREG?` returns them. Use **Read last failure**
+in **Events** to query `CEER`. An IP address alone does not verify Internet access. History is
+cleared on disconnect/reconnect and is not saved.
 
 ### AI Diag ★ Beta
 
@@ -609,8 +638,8 @@ You can also reach me through my GitHub profile: [@yassineflag](https://github.c
 ModemDiag's own source retains this MIT license. The combined open-source executable is distributed
 under GPLv3 terms because it includes PyQt6. Third-party components retain their respective licenses
 and copyright notices. Each binary ZIP includes one `NOTICES.txt` containing full license texts and
-exact dependency-source links. Download `ModemDiag-1.2-source.zip` separately from the same release
-page for the matching application source, build scripts and both platforms' build records.
+exact dependency-source links. Download `ModemDiag-1.3-source.zip` separately from the same release
+page for the matching application source, build scripts and records for the platforms included in the release.
 See [third-party notices](docs/THIRD_PARTY_NOTICES.md) and Help → Licenses in the application.
 
 AT-command features help users configure, test and communicate with compatible IoT devices. No
