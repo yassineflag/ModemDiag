@@ -46,11 +46,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "MODEMDIAG_WINDOWS_REVIEW=$env:MODEMDIAG_WINDOWS_REVIEW" >> $env:GITHUB_ENV
 
+      - name: Prepare the batch launcher
+        shell: pwsh
+        run: |
+          # CMD needs CRLF while the packaged source must match the v1.3 tag byte for byte.
+          $launcher = (Get-Content -LiteralPath 'build.bat' -Raw -Encoding utf8) -replace '\r?\n', "`r`n"
+          [IO.File]::WriteAllText((Join-Path $PWD 'build-windows-ci.cmd'), $launcher, [Text.UTF8Encoding]::new($false))
+
       - name: Build Windows release
         shell: cmd
         run: |
           set "PATH=%pythonLocation%;%pythonLocation%\Scripts;%SystemRoot%\System32;%SystemRoot%"
-          call build.bat --release < NUL
+          call build-windows-ci.cmd --release < NUL
 
       - name: Check Windows startup and signed online policy
         shell: pwsh
