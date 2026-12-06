@@ -1,6 +1,15 @@
 # ModemDiag progress and verification
 
-## 1.3 — Linux x86_64, 2026-12-05
+## 1.3.1 — Linux x86_64 and Windows x64, 2026-12-06
+
+- Windows builds produce a single `ModemDiag.exe`. The Windows ZIP includes the executable
+  and `NOTICES.txt`.
+- Shortened the README and moved detailed setup, troubleshooting, and release instructions into
+  the [guide](GUIDE.md). Refreshed the dashboard and added Events screenshots in both themes.
+- The GitHub Windows workflow builds a specified release tag and checks the ZIP, executable
+  version, startup, and signed release-policy retrieval before making the build available.
+
+## 1.3 — Linux x86_64 and Windows x64, 2026-12-05
 
 - Added standard 3GPP reads for device identity, radio and registration state, including IMS
   capabilities when reported. Auto selects the matching Quectel or Fibocom FM350 cell profile.
