@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refresh README screenshots using the real UI and entirely simulated data.
+"""Capture the application screenshots used by the documentation.
 
 Run: QT_QPA_PLATFORM=offscreen python3 tools/capture_screenshots.py
 No serial ports, network checks, existing settings or session logs are used.
@@ -25,9 +25,12 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 from modemdiag.core import paths
 from modemdiag.core.serial_manager import SerialManager
 from modemdiag.core.release_check import ReleaseGuard
-from modemdiag.core.network_status import overview_steps, parse_snapshot
+from modemdiag.core.network_status import (
+    cell_steps, overview_steps, parse_operator_scan, parse_snapshot, resolve_cell_profile,
+)
 from modemdiag.core.ai_client import AIClient
 from modemdiag.core.ai_diagnostics import parse_plan
+from modemdiag.ui.events_panel import describe_report
 from modemdiag.ui.port_selector import PortSelectorWidget
 from modemdiag.ui.styles import DARK_THEME
 from modemdiag.ui.terminal_panel import TerminalPanel
@@ -51,8 +54,8 @@ RESPONSES = {
 
 DASHBOARD_RESPONSES = {
     **RESPONSES,
-    "AT+CGMI": "Example manufacturer\r\nOK",
-    "AT+CGMM": "LTE modem (example)\r\nOK",
+    "AT+CGMI": "Quectel\r\nOK",
+    "AT+CGMM": "EC25\r\nOK",
     "AT+CGMR": "DEMO-FIRMWARE\r\nOK",
     "AT+COPS?": '+COPS: 0,0,"Example Mobile",7\r\nOK',
     "AT+CESQ": "+CESQ: 99,99,255,255,20,50\r\nOK",
@@ -60,13 +63,41 @@ DASHBOARD_RESPONSES = {
     "AT+CGREG?": "+CGREG: 0,0\r\nOK",
     "AT+CEREG?": '+CEREG: 2,1,"1234","1234567",7\r\nOK',
     "AT+C5GREG?": "+C5GREG: 0,0\r\nOK",
-    "AT+CIREG?": "+CIREG: 0,1\r\nOK",
+    "AT+CIREG?": "+CIREG: 2,1,5\r\nOK",
     "AT+CFUN?": "+CFUN: 1\r\nOK",
+    "AT+CSCON?": "+CSCON: 1,1\r\nOK",
     "AT+CGDCONT?": '+CGDCONT: 1,"IPV4V6","internet.example","0.0.0.0"\r\n+CGDCONT: 2,"IPV6","ims.example","::"\r\nOK',
     "AT+CGACT?": "+CGACT: 1,1\r\n+CGACT: 2,1\r\nOK",
     "AT+CGPADDR": '+CGPADDR: 1,"198.51.100.24"\r\n+CGPADDR: 2,"2001:db8::24"\r\nOK',
-
+    "AT+CGCONTRDP": (
+        '+CGCONTRDP: 1,5,"internet.example","198.51.100.24.255.255.255.0","198.51.100.1","192.0.2.53"\r\n'
+        '+CGCONTRDP: 2,6,"ims.example","2001:db8::24/64","","2001:db8::53","","2001:db8::60","",1\r\nOK'
+    ),
+    "AT+CGDSCONT?": "OK",
+    "AT+CGSCONTRDP": "OK",
+    "AT+CGEQOSRDP": "+CGEQOSRDP: 1,9\r\n+CGEQOSRDP: 2,5\r\nOK",
+    'AT+QENG="servingcell"': (
+        '+QENG: "servingcell","CONNECT","LTE","FDD",001,01,1234567,123,1650,3,5,5,1234,-91,-10,-67,16,9,230,-\r\nOK'
+    ),
+    'AT+QENG="neighbourcell"': (
+        '+QENG: "neighbourcell intra","LTE",1650,124,-12,-99,-70,8,37,7,16,6,44\r\n'
+        '+QENG: "neighbourcell intra","LTE",1650,125,-14,-106,-74,3,37,7,16,6,44\r\n'
+        '+QENG: "neighbourcell inter","LTE",2850,210,-13,-103,-72,5,0,0,30,6\r\nOK'
+    ),
 }
+
+OPERATOR_SCAN = (
+    '+COPS: (2,"Example Mobile","Example","00101",7),'
+    '(1,"Lab Wireless","Lab","00102",7),(1,"Example Mobile","Example","00101",2),(0-4),(0-2)\r\nOK'
+)
+
+EVENT_REPORTS = (
+    '+CEREG: 1,"1234","1234567",7',
+    "+CSCON: 1",
+    "+CGEV: ME PDN ACT 1",
+    "+CIREGU: 1,5",
+    "+CEER: No report available",
+)
 
 DEMO_STEPS = [
     {"command": "ATI", "description": "Identify Fibocom module", "expect": "OK"},
@@ -105,7 +136,9 @@ def capture(app, window, filename):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--theme", choices=("dark", "light"), default="dark")
-    parser.add_argument("--only", choices=("dashboard.png", "ai-diag.png", "fibocom.png", "automation.png", "updates.png"))
+    parser.add_argument("--only", choices=(
+        "dashboard.png", "events.png", "ai-diag.png", "fibocom.png", "automation.png", "updates.png",
+    ))
     args = parser.parse_args()
     app = QApplication([])
     app.setStyleSheet(DARK_THEME)
@@ -147,7 +180,7 @@ def main():
             window._terminal.set_input_enabled(True)
             window._conn_lbl.setText("● Example session")
             window._conn_lbl.setStyleSheet("color:#3fb950; margin-right:12px;")
-            window._status_bar.showMessage(f"ModemDiag {__version__} — interface and workflow examples")
+            window._status_bar.showMessage(f"ModemDiag {__version__}")
             window.centralWidget().layout().itemAt(1).widget().setSizes([900, 540])
             window.show()
 
@@ -155,29 +188,47 @@ def main():
             terminal = window._terminal
             window.resize(1440, 1180)
             window._dashboard.set_connected(True)
+            window._events_panel.set_connected(True)
             # Build a deterministic history from sample observations, never I/O.
             end = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
             levels = [32, 34, 33, 36, 39, 37, 40, 42, 41, 39, 44, 46, 45, 44,
                       47, 49, 46, 43, 44, 45, 48, 51, 49, 47, 46, 44, 47, 49,
                       51, 53, 52, 50, 48, 49, 52, 54, 53, 51, 49, 48, 49, 50]
+            commands = overview_steps() + cell_steps("Quectel")
             for index, level in enumerate(levels):
-                sample = {step["command"]: DASHBOARD_RESPONSES[step["command"]]
-                          for step in overview_steps()}
+                sample = {step["command"]: DASHBOARD_RESPONSES.get(step["command"], "ERROR")
+                          for step in commands}
                 sample["AT+CESQ"] = f"+CESQ: 99,99,255,255,20,{level}\r\nOK"
                 sample["AT+CSQ"] = f"+CSQ: {min(31, 15 + index // 5)},99\r\nOK"
                 if index < 26:
-                    cell_id = "1234560" if index < 12 else "1234561"
+                    cell_id, pci = ("1234560", 118) if index < 12 else ("1234561", 121)
                     sample["AT+CEREG?"] = f'+CEREG: 2,1,"1234","{cell_id}",7\r\nOK'
+                    serving = 'AT+QENG="servingcell"'
+                    sample[serving] = sample[serving].replace("1234567,123", f"{cell_id},{pci}")
                 if index < 28:
                     sample["AT+CIREG?"] = "+CIREG: 0,0\r\nOK"
-                window._dashboard.show_snapshot(parse_snapshot([
-                    {"command": command, "response": response, "success": True}
-                    for command, response in sample.items()]), observed_at=end - timedelta(seconds=(len(levels) - index - 1) * 10))
+                snapshot = parse_snapshot([
+                    {"command": command, "response": response, "success": response != "ERROR"}
+                    for command, response in sample.items()
+                ])
+                snapshot.cell_profile = resolve_cell_profile("Auto", snapshot)
+                observed_at = end - timedelta(seconds=(len(levels) - index - 1) * 10)
+                window._dashboard.show_snapshot(snapshot, observed_at=observed_at)
+            with patch("modemdiag.ui.dashboard_panel.datetime") as scan_clock:
+                scan_clock.now.return_value.astimezone.return_value = end
+                window._dashboard.show_operator_scan("Operator scan complete", parse_operator_scan(OPERATOR_SCAN))
             terminal.clear()
             terminal.append_info("Network dashboard · Example session")
             for command in ("AT+CPIN?", "AT+COPS?", "AT+CSQ", "AT+CESQ", "AT+CEREG?", "AT+CIREG?", "AT+CGATT?"):
                 exchange(terminal, command, DASHBOARD_RESPONSES)
             save("dashboard.png")
+
+            window.resize(1440, 680)
+            window._tabs.setCurrentWidget(window._events_panel)
+            for seconds, report in enumerate(EVENT_REPORTS, 1):
+                source, message = describe_report(report)
+                window._events_panel.add_event(end + timedelta(seconds=seconds), source, message, report)
+            save("events.png")
 
             window.resize(1440, 900)
             window._tabs.setCurrentWidget(window._ai_panel)
