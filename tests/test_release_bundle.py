@@ -26,6 +26,8 @@ class ReleaseBundleTests(unittest.TestCase):
             "src/modemdiag/app.py": "# application",
             "resources/macros/example_lte_check.yaml": "steps: []",
             "docs/CHANGELOG.md": "# Progress fixture\n",
+            "docs/GUIDE.md": "# User guide fixture\n",
+            "docs/events.png": "screenshot fixture",
             "local-ignored/build/release/licenses/common/GPL-3": "GPL fixture",
             f"local-ignored/dist/{self.exe_name}": "executable fixture",
         }
@@ -72,6 +74,8 @@ class ReleaseBundleTests(unittest.TestCase):
         with zipfile.ZipFile(source_path) as source:
             self.assertIn("modemdiag/src/modemdiag/app.py", source.namelist())
             self.assertIn("modemdiag/docs/CHANGELOG.md", source.namelist())
+            self.assertIn("modemdiag/docs/GUIDE.md", source.namelist())
+            self.assertIn("modemdiag/docs/events.png", source.namelist())
             manifest = json.loads(source.read("modemdiag/sources.json"))
             self.assertEqual(manifest["platforms"], [bundle.platform_label()])
             self.assertEqual(manifest["sources"], [{**self.record, "file": bundle.platform_label() + "/" + self.record["file"]}])
@@ -270,7 +274,8 @@ class ReleaseBundleTests(unittest.TestCase):
         (self.root / "src/linked.py").symlink_to(self.root / ".env")
         selected = {path.relative_to(self.root).as_posix() for path in bundle.project_files(self.root)}
         self.assertEqual(selected, {"main.py", "README.md", "LICENSE", "src/modemdiag/__init__.py",
-                                    "src/modemdiag/app.py", "resources/macros/example_lte_check.yaml", "docs/CHANGELOG.md"})
+                                    "src/modemdiag/app.py", "resources/macros/example_lte_check.yaml",
+                                    "docs/CHANGELOG.md", "docs/GUIDE.md", "docs/events.png"})
 
     def test_changed_application_files_require_a_rebuild(self):
         (self.root / "src/modemdiag/app.py").write_text("# changed after build")

@@ -70,6 +70,6 @@ else
 fi
 if [ "$MODEMDIAG_RELEASE" = 1 ]; then
     echo "  Release    : binary ZIP plus separate source ZIP in local-ignored/dist/"
-    echo "  Multi-platform release: combine both builds' metadata as described in README.md."
+    echo "  Multi-platform release: combine both builds' metadata as described in docs/GUIDE.md."
 fi
 echo "  User data  : ~/.local/share/ModemDiag/"

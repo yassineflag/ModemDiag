@@ -599,7 +599,8 @@ def project_files(root):
     """Explicit source allowlist: local settings, drafts and captures stay out."""
     root = Path(root)
     for name in ("main.py", "README.md", "LICENSE", ".gitignore", "requirements.txt", "build.sh", "build.bat",
-                 "release-policy.json", ".github/CONTRIBUTING.md", "docs/THIRD_PARTY_NOTICES.md", "docs/CHANGELOG.md"):
+                 "release-policy.json", ".github/CONTRIBUTING.md", "docs/THIRD_PARTY_NOTICES.md",
+                 "docs/CHANGELOG.md", "docs/GUIDE.md"):
         path = root / name
         if path.is_file() and not path.is_symlink():
             yield path
@@ -613,7 +614,8 @@ def project_files(root):
         if path.is_file() and not path.is_symlink():
             yield path
     for name in ("fibocom.png", "fibocom-light.png", "automation.png", "automation-light.png",
-                 "dashboard.png", "dashboard-light.png", "ai-diag.png", "ai-diag-light.png",
+                 "dashboard.png", "dashboard-light.png", "events.png", "events-light.png",
+                 "ai-diag.png", "ai-diag-light.png",
                  "updates.png", "updates-light.png"):
         path = root / "docs" / name
         if path.is_file():
