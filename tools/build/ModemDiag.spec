@@ -5,9 +5,11 @@ from pathlib import Path
 
 block_cipher = None
 ROOT = Path(SPECPATH).parents[1]
-bundle_mode = os.environ.get("MODEMDIAG_BUNDLE_MODE", "onedir" if sys.platform == "win32" else "onefile")
-if bundle_mode not in ("onedir", "onefile"):
-    raise ValueError("MODEMDIAG_BUNDLE_MODE must be onedir or onefile")
+bundle_mode = "onefile"
+if sys.platform != "win32":
+    bundle_mode = os.environ.get("MODEMDIAG_BUNDLE_MODE", "onefile")
+    if bundle_mode not in ("onedir", "onefile"):
+        raise ValueError("MODEMDIAG_BUNDLE_MODE must be onedir or onefile")
 
 datas = [
     (str(ROOT / "LICENSE"),     "."),
